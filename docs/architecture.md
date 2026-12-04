@@ -9,11 +9,12 @@ flowchart LR
     checkout -. "publishes orders.placed" .-> kafka[(Kafka)]
     kafka -. "consumes orders.placed (KAFKA_BROKERS)" .-> email
     email --> db[(Postgres mailbox, DATABASE_URL)]
+    email -. "SendEmail, only with SES sending on" .-> ses[Amazon SES]
     email -. "OTLP gRPC, optional" .-> otel[OTLP collector]
     email -. "push, optional" .-> pyro[Pyroscope]
 ```
 
-email-service sends no real mail: no SMTP and no provider. It renders the order-confirmation template and, on the Kafka path, stores the mail in its Postgres database that the frontend reads through `MailboxService` on the same port. It calls no other service. The callers are taken from the README ("Called by"); `checkout-service` publishing the event and calling `SendOrderConfirmation` was checked in its `origin/main` code on 2026-11-21, the frontend's use of the mailbox RPCs too (`ListOrderEmails`, `GetOrderEmail` in `cmd/server/mailbox.go`).
+email-service renders the order-confirmation template and, on the Kafka path, stores the mail in its Postgres database that the frontend reads through `MailboxService` on the same port. It calls no other service of the platform; with [real sending](sending.md) switched on (off by default) a sender thread also hands queued mails to Amazon SES. The callers are taken from the README ("Called by"); `checkout-service` publishing the event and calling `SendOrderConfirmation` was checked in its `origin/main` code on 2026-11-21, the frontend's use of the mailbox RPCs too (`ListOrderEmails`, `GetOrderEmail` in `cmd/server/mailbox.go`).
 
 ## The two paths
 

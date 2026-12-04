@@ -43,4 +43,6 @@ Active only when `KAFKA_BROKERS` is non-empty. Event format: a JSON object with 
 
 Neither the consumer nor the gRPC path logs the recipient or the address (the gRPC path logs `order=<id>`). The Kafka client's own log lines go through the same JSON format, identical lines are rate limited to one per minute. Counts are also metrics, pushed over OTLP like the RPC metrics (this service has no `/metrics`): `email_events_processed_total{outcome}` (`stored`, `duplicate`, `skipped`; all three start at 0) and `kafka_consumer_lag`, see Observability. Records that fail and are retried are not counted (they are `error` log lines).
 
+With real sending on, the new mail of an allowed recipient is also queued for Amazon SES, in the transaction that stores it; the offset never waits for SES ([Real sending](sending.md)).
+
 **Connection and rights.** TLS and SASL/SCRAM come from `KAFKA_SECURITY_PROTOCOL` and its companions (see Configuration). On the brokers the service's user needs `Read` and `Describe` on the topic and `Read` on its consumer group, and nothing else: it never creates topics, so it needs no `Create` right. A refused password or an untrusted broker certificate shows up as the Kafka client's own `error` lines (rate limited); the consumer keeps retrying and health stays `SERVING`.

@@ -16,6 +16,7 @@ import logging
 import re
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from jinja2 import TemplateError
@@ -123,8 +124,13 @@ def parse_event(value: bytes | None) -> tuple[dict | None, str]:
     return event, ""
 
 
-def handle_message(store: MailboxStore, pos: Position, value: bytes | None) -> str:
-    """Handle one record. Returns STORED, DUPLICATE or SKIPPED; raises TransientError when it must be retried."""
+def handle_message(
+    store: MailboxStore, pos: Position, value: bytes | None, send_to: Callable[[str], bool] | None = None
+) -> str:
+    """Handle one record. Returns STORED, DUPLICATE or SKIPPED; raises TransientError when it must be retried.
+
+    `send_to` is given when real sending (SES) is on: it says whether this recipient may be sent to. Sending itself is
+    the sender thread's job (ses_sender.py): the offset never waits for SES."""
     event, reason = parse_event(value)
     if event is None:
         logger.warning(f"skipping record {pos}: {reason}")
@@ -138,8 +144,9 @@ def handle_message(store: MailboxStore, pos: Position, value: bytes | None) -> s
         # deterministic: the same record would fail the same way, so retrying only blocks the partition
         logger.error(f"skipping record {pos} order={order_id}: cannot render the confirmation ({type(err).__name__})")
         return SKIPPED
+    send = send_to is not None and send_to(event["email"])
     try:
-        mail_id = store.add(event["event_id"], order_id, event["email"], subject_for(order_id), html, text)
+        mail_id = store.add(event["event_id"], order_id, event["email"], subject_for(order_id), html, text, send=send)
     except InvalidMail as err:
         # deterministic as well: the database refuses this mail every time
         logger.error(f"skipping record {pos} order={order_id}: the mailbox cannot hold this mail ({err})")
@@ -151,6 +158,9 @@ def handle_message(store: MailboxStore, pos: Position, value: bytes | None) -> s
         return DUPLICATE
     # The recipient is deliberately not logged (contract: never log the payload); the order id identifies the mail.
     logger.info(f"A request to send order confirmation email for order={order_id} has been received ({pos}).")
+    if send_to is not None:
+        note = "queued for sending" if send else "stored only: the recipient is not on SES_ALLOWED_RECIPIENTS"
+        logger.info(f"confirmation for order={order_id} {note}")
     return STORED
 
 
@@ -182,6 +192,7 @@ class OrdersPlacedConsumer:
         backoff_max: float = 30.0,
         poll_timeout_ms: int = 500,
         security: dict | None = None,
+        send_to: Callable[[str], bool] | None = None,
     ):
         self.brokers, self.group_id, self.store, self.stop_event, self.topic = (
             brokers,
@@ -192,6 +203,7 @@ class OrdersPlacedConsumer:
         )
         self._factory = consumer_factory or self._kafka_consumer
         self._security = dict(security or {})  # TLS and SASL options (kafka_settings.client_options)
+        self._send_to = send_to  # None while SES sending is off
         self._backoff_initial, self._backoff_max = backoff_initial, backoff_max
         self._poll_timeout_ms = poll_timeout_ms
         self._thread: threading.Thread | None = None
@@ -324,7 +336,7 @@ class OrdersPlacedConsumer:
             backoff = Backoff(self._backoff_initial, self._backoff_max)
             while True:
                 try:
-                    outcome = handle_message(self.store, pos, record.value)
+                    outcome = handle_message(self.store, pos, record.value, self._send_to)
                     break
                 except TransientError as err:
                     self.failed_attempts += 1

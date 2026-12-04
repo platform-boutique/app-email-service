@@ -18,7 +18,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
@@ -80,6 +80,27 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             "CREATE INDEX emails_order_id ON emails (order_id)",
         ),
     ),
+    (
+        # The record of what was handed to Amazon SES: one row per mail that is to be sent (see ses_sender.py). The
+        # primary key on the event is what makes a redelivered event, on any replica, send nothing twice.
+        2,
+        (
+            """CREATE TABLE email_sends (
+    event_id        text PRIMARY KEY REFERENCES emails (event_id) ON DELETE CASCADE,
+    state           text NOT NULL CHECK (state IN ('pending', 'sending', 'sent', 'failed', 'unknown', 'blocked')),
+    attempts        integer NOT NULL DEFAULT 0,
+    next_attempt_at timestamptz NOT NULL,
+    claim_token     text,
+    claimed_at      timestamptz,
+    sent_at         timestamptz,
+    ses_message_id  text,
+    last_error      text,
+    updated_at      timestamptz NOT NULL
+)""",
+            "CREATE INDEX email_sends_due ON email_sends (next_attempt_at) WHERE state = 'pending'",
+            "CREATE INDEX email_sends_in_flight ON email_sends (claimed_at) WHERE state = 'sending'",
+        ),
+    ),
 )
 
 
@@ -92,6 +113,29 @@ class Mail:
     html_body: str
     text_body: str
     created_at: datetime  # timezone-aware UTC
+
+
+@dataclass(frozen=True)
+class PendingSend:
+    """A claimed row of email_sends with the mail to send."""
+
+    event_id: str
+    token: str  # proves the claim when the result is written
+    attempts: int  # this one included
+    order_id: str
+    to_addr: str
+    subject: str
+    html_body: str
+    text_body: str
+
+
+@dataclass(frozen=True)
+class SendStatus:
+    state: str
+    attempts: int
+    next_attempt_at: datetime
+    ses_message_id: str | None
+    last_error: str | None
 
 
 def _now() -> datetime:
@@ -299,20 +343,116 @@ class MailboxStore:
             raise MailboxError(describe(err, self._secrets)) from None
 
     def add(
-        self, event_id: str, order_id: str, to_addr: str, subject: str, html_body: str, text_body: str
+        self,
+        event_id: str,
+        order_id: str,
+        to_addr: str,
+        subject: str,
+        html_body: str,
+        text_body: str,
+        send: bool = False,
     ) -> str | None:
         """Store a mail. Returns its id, or None when this event_id was stored before (replay: nothing changes).
 
+        With `send`, a NEW mail also gets its pending row in email_sends, in the same transaction: there is never a
+        stored mail that should be sent and is not queued, and a replay queues nothing.
         Raises MailboxError (retry) or InvalidMail (this mail can never be stored).
         """
+        now = self._clock()
         with self._transaction(self.write_timeout) as conn:
             row = conn.execute(
                 "INSERT INTO emails (id, event_id, order_id, to_addr, subject, html_body, text_body, created_at)"
                 " VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"
                 " ON CONFLICT (event_id) DO NOTHING RETURNING id",
-                (str(uuid.uuid4()), event_id, order_id, to_addr, subject, html_body, text_body, self._clock()),
+                (str(uuid.uuid4()), event_id, order_id, to_addr, subject, html_body, text_body, now),
             ).fetchone()
+            if row and send:
+                conn.execute(
+                    "INSERT INTO email_sends (event_id, state, next_attempt_at, updated_at)"
+                    " VALUES (%s, 'pending', %s, %s)",
+                    (event_id, now, now),
+                )
         return row[0] if row else None
+
+    # -- the sent record (ses_sender.py) -------------------------------------
+
+    def claim_send(self, token: str) -> PendingSend | None:
+        """Take the oldest due send: from now on it is 'sending' under `token`, so no other replica takes it."""
+        with self._transaction(self.write_timeout) as conn:
+            row = conn.execute(
+                "WITH due AS MATERIALIZED ("
+                " SELECT event_id FROM email_sends WHERE state = 'pending' AND next_attempt_at <= %(now)s"
+                " ORDER BY next_attempt_at, event_id LIMIT 1 FOR UPDATE SKIP LOCKED)"
+                " UPDATE email_sends s SET state = 'sending', attempts = s.attempts + 1, claim_token = %(token)s,"
+                " claimed_at = %(now)s, updated_at = %(now)s FROM due, emails e"
+                " WHERE s.event_id = due.event_id AND e.event_id = s.event_id"
+                " RETURNING s.event_id, s.claim_token, s.attempts,"
+                " e.order_id, e.to_addr, e.subject, e.html_body, e.text_body",
+                {"now": self._clock(), "token": token},
+            ).fetchone()
+        return None if row is None else PendingSend(*row)
+
+    def release_send(self, token: str) -> None:
+        """Undo a claim under which nothing was handed to SES: the row is due again and the attempt does not count."""
+        with self._transaction(self.write_timeout) as conn:
+            conn.execute(
+                "UPDATE email_sends SET state = 'pending', attempts = attempts - 1, claim_token = NULL,"
+                " claimed_at = NULL, updated_at = %s WHERE state = 'sending' AND claim_token = %s",
+                (self._clock(), token),
+            )
+
+    def finish_send(
+        self,
+        send: PendingSend,
+        state: str,
+        error: str | None = None,
+        message_id: str | None = None,
+        retry_in: float = 0.0,
+    ) -> bool:
+        """Record what happened to a claimed send: 'sent', 'pending' (again in `retry_in` s), 'failed', 'unknown' or
+        'blocked'. False when the row is no longer under this claim. 'sent' also replaces 'unknown': a success that
+        could only be written after the claim had been given up on is still the truth."""
+        now = self._clock()
+        with self._transaction(self.write_timeout) as conn:
+            row = conn.execute(
+                "UPDATE email_sends SET state = %(state)s, last_error = %(error)s, ses_message_id = %(message_id)s,"
+                " sent_at = %(sent_at)s, next_attempt_at = %(next)s, updated_at = %(now)s"
+                " WHERE event_id = %(event_id)s AND claim_token = %(token)s AND state = ANY(%(from)s) RETURNING 1",
+                {
+                    "state": state,
+                    "error": error,
+                    "message_id": message_id,
+                    "sent_at": now if state == "sent" else None,
+                    "next": now + timedelta(seconds=retry_in),
+                    "now": now,
+                    "event_id": send.event_id,
+                    "token": send.token,
+                    "from": ["sending", "unknown"] if state == "sent" else ["sending"],
+                },
+            ).fetchone()
+        return row is not None
+
+    def expire_sends(self, older_than: float) -> list[str]:
+        """Claims older than `older_than` seconds without a result (the sender died in between): SES may or may not
+        have the mail, so they become 'unknown' and are not sent again. Returns their order ids."""
+        now = self._clock()
+        with self._transaction(self.write_timeout) as conn:
+            rows = conn.execute(
+                "UPDATE email_sends s SET state = 'unknown', last_error = 'claimed, but no result was recorded',"
+                " updated_at = %s FROM emails e WHERE e.event_id = s.event_id AND s.state = 'sending'"
+                " AND s.claimed_at < %s RETURNING e.order_id",
+                (now, now - timedelta(seconds=older_than)),
+            ).fetchall()
+        return [r[0] for r in rows]
+
+    def send_status(self, event_id: str) -> SendStatus | None:
+        with self._transaction(self.write_timeout) as conn:
+            row = conn.execute(
+                "SELECT state, attempts, next_attempt_at, ses_message_id, last_error FROM email_sends"
+                " WHERE event_id = %s",
+                (event_id,),
+            ).fetchone()
+        return None if row is None else SendStatus(row[0], row[1], row[2].astimezone(UTC), row[3], row[4])
 
     def list_for_orders(self, order_ids: list[str], timeout: float | None = None) -> list[Mail]:
         """Mails of the given orders, newest first, WITHOUT bodies (the body fields are empty)."""

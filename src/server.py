@@ -30,6 +30,7 @@ from grpc_reflection.v1alpha import reflection  # noqa: E402
 from jinja2 import TemplateError  # noqa: E402
 
 import kafka_settings  # noqa: E402
+import ses_sender  # noqa: E402
 
 # Imported after the logger exists: these modules log through it. Importing telemetry (directly or through
 # mailbox_service) patches grpc.server before create_server() runs.
@@ -61,7 +62,7 @@ kafka_logger.propagate = False
 
 
 class EmailServiceServicer(email_pb2_grpc.EmailServiceServicer):
-    """Dummy email service — logs the confirmation instead of sending real email."""
+    """The direct path: renders the confirmation and logs the request; it stores and sends nothing."""
 
     def SendOrderConfirmation(self, request, context):
         end_metrics = start_rpc_metrics("SendOrderConfirmation")
@@ -248,6 +249,9 @@ def main() -> int:
             topic = topic_name(os.environ.get("KAFKA_TOPIC_PREFIX"))
             security = kafka_settings.client_options(os.environ)
         store = open_store(os.environ.get("DATABASE_URL", ""), kafka_on=bool(brokers))
+        ses = ses_sender.settings_from_env(os.environ)
+        if ses is not None and isinstance(store, NoMailbox):
+            raise ConfigError("SES_SENDING_ENABLED=true needs DATABASE_URL (the record of what was sent)")
     except ValueError as err:
         logger.error("invalid configuration", extra={"error": str(err)})
         return 1
@@ -271,7 +275,9 @@ def main() -> int:
     consumer = None
     if brokers:
         group = os.environ.get("KAFKA_CONSUMER_GROUP") or "email-service"
-        consumer = OrdersPlacedConsumer(brokers, group, store, stop_event, topic=topic, security=security)
+        consumer = OrdersPlacedConsumer(
+            brokers, group, store, stop_event, topic=topic, security=security, send_to=ses.allows if ses else None
+        )
         consumer.register_metrics(telemetry.meter)
         if ignored := kafka_settings.ignored_variables(os.environ):
             logger.warning(f"set but not used with this KAFKA_SECURITY_PROTOCOL: {', '.join(ignored)}")
@@ -279,8 +285,19 @@ def main() -> int:
         logger.info(f"consuming {topic} from {','.join(brokers)} as group {group} ({protocol})")
     else:
         logger.info("KAFKA_BROKERS is empty: the orders.placed consumer is off")
-    workers = MailboxWorkers(store, [consumer], stop_event)
-    workers.start()  # waits for the database, then starts the consumer
+    sender = None
+    if ses is not None:
+        sender = ses_sender.SesSender(ses, store, stop_event)
+        sender.register_metrics(telemetry.meter)
+        logger.info(f"SES sending is on (region {ses.region}, {len(ses.allowed)} allowed recipients)")
+        if not ses.allowed:
+            logger.warning("SES_ALLOWED_RECIPIENTS is empty: nothing will be sent")
+        if consumer is None:
+            logger.warning("KAFKA_BROKERS is empty: no new mails are queued for sending")
+    elif ses_sender.ignored_value(os.environ):
+        logger.warning("SES_SENDING_ENABLED is neither true nor false: sending stays off")
+    workers = MailboxWorkers(store, [consumer, sender], stop_event)
+    workers.start()  # waits for the database, then starts the consumer and the sender
 
     stop_event.wait()
     shutdown(server, workers)

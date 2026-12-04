@@ -24,10 +24,14 @@
 | `KAFKA_SASL_USERNAME` / `KAFKA_SASL_PASSWORD` | — | Required with `SASL_*`. The password is a secret: taken as it is, never logged, read at start (a rotated one needs a restart) |
 | `KAFKA_SSL_CA_FILE` | empty (system trust store) | PEM file with the CA that signed the brokers' certificates (`SSL` / `SASL_SSL`) |
 | `DATABASE_URL` | empty | Postgres connection string of the mailbox, e.g. `postgres://email:<password>@host:5432/email?sslmode=verify-full&sslrootcert=/path/ca.pem` (TLS and every other connection option come from the URL; percent-encode special characters of the password). **Required with `KAFKA_BROKERS` set** (else exit 1); with Kafka off and no URL there is no mailbox and the mailbox RPCs answer empty. The schema is versioned: forward-only migrations run at start (`schema_migrations` table, safe with several replicas starting at once); a database newer than the release stops the process. An unusable URL is exit 1; a database that is not there is waited for (health `NOT_SERVING` until the mailbox is ready). `connect_timeout` defaults to 5 s unless the URL sets it |
+| `SES_SENDING_ENABLED` | off | `true` sends the confirmations of `orders.placed` events through Amazon SES; needs `SES_FROM_ADDRESS`, `AWS_REGION` and `DATABASE_URL` (see [Real sending](sending.md)) |
+| `SES_ALLOWED_RECIPIENTS` | empty (nobody) | Comma separated full addresses that may be sent to |
+| `SES_FROM_ADDRESS` | — | The verified SES identity mails are sent from; required with sending on |
+| `AWS_REGION` / `AWS_DEFAULT_REGION` | — | SES region; required with sending on. Credentials come from the AWS default chain (IRSA in the cluster) |
 
 Notes:
 
-- The only secrets are the password inside `DATABASE_URL` and, with SASL, the Kafka password. No mail-server settings exist.
+- The only secrets are the password inside `DATABASE_URL` and, with SASL, the Kafka password. No mail-server settings and no AWS keys are configured.
 - Telemetry is **pushed**, not scraped: traces, metrics and logs share one OTLP/gRPC endpoint (Alloy); profiles go to Pyroscope (via Alloy). `service.instance.id` is the pod hostname, so replicas stay distinct in Mimir.
 - The former Prometheus endpoint (`METRICS_PORT`) no longer exists. Logs go to stdout as JSON lines and, with telemetry on, are additionally exported over OTLP with trace ids.
 - With everything unset the service starts with telemetry and profiling off: the OTel SDK and exporters are not even imported, the RPC metric instruments are API no-ops, and the startup line is `{"message":"starting", ... "telemetry":"telemetry off, profiling off"}` (tests run the real server and check it; not re-checked in the image).

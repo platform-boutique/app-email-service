@@ -38,6 +38,7 @@ The service keeps no state of its own: the mailbox is in Postgres ([ADR 3](adr/0
 | Commit fails | retried with backoff; after a rebalance the record is redelivered and ignored as a duplicate |
 | Malformed event, wrong `schema_version`, other `event_type`, missing fields | warning log with topic, partition, offset and the reason (never the payload), record skipped and committed |
 | Event that cannot be rendered | error log with order id and offset, skipped (retrying cannot help) |
+| SES unreachable, slow or refusing (sending on) | the mail is stored and the offset committed regardless; refused sends are retried, unclear ones become `unknown` (see [Real sending](sending.md)) |
 | `ListOrderEmails` with more than 50 distinct ids | `INVALID_ARGUMENT` |
 | Unknown mail, or a mail of another order | `NOT_FOUND` (`email not found`) |
 | Database error in a mailbox RPC | `UNAVAILABLE` |
@@ -50,6 +51,7 @@ The service keeps no state of its own: the mailbox is in Postgres ([ADR 3](adr/0
 | No mails in the frontend's `/emails` | is `KAFKA_BROKERS` set? With Kafka off nothing is stored. Is the pod ready (mailbox log line "mailbox ready")? Then the consumer logs and the order id of the event |
 | Mails missing for some orders | checkout logs `EVENT NOT PUBLISHED order=<id>` when the publish failed; nothing re-publishes it |
 | Same event twice | by design one mail: the unique `event_id` ignores the duplicate (`duplicate event` info log) |
+| A confirmation did not arrive (sending on) | `email_sends` for the order (queries in [Real sending](sending.md)); no row means the recipient was not allowed or sending was off when the event was stored |
 | Mailbox table grows | there is no retention; delete rows of `emails` by hand |
 | Process exits at start | the log line says why: `DATABASE_URL` missing or unusable, or the database schema is newer than this release supports |
 

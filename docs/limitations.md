@@ -1,6 +1,6 @@
 # Known limitations
 
-- Does not send email; the mailbox is the only place a "sent" mail exists.
+- Real mail only with SES sending on (off by default), only from the Kafka path and only to allowlisted addresses; a confirmation can be missing after some failures (see [Real sending](sending.md)). Bounces and complaints are not processed. Not tried against AWS.
 - The template has no logo or web font (no external resources: the mail is shown in a sandboxed iframe); the legacy gRPC path renders ids and a computed total because that request carries no names or total.
 - Neither path logs the recipient address (the gRPC path used to; it logs `order=<id>` now).
 - No retention or pruning: the mailbox grows with every order.
