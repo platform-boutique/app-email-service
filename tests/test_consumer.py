@@ -170,7 +170,8 @@ class FakeKafka:
     def partitions_for_topic(self, topic):
         return {0}
 
-    def commit(self, offsets):
+    def commit(self, offsets, timeout_ms=None):
+        assert timeout_ms == 5000  # bounded: not the client's own request timeout
         with PROGRESS:
             self.commits.append({tp.partition: m.offset for tp, m in offsets.items()})
             PROGRESS.notify_all()
@@ -229,11 +230,11 @@ def test_a_failing_commit_is_retried(store):
     fake = FakeKafka([event_bytes("A")])
     real_commit, attempts = fake.commit, []
 
-    def flaky_commit(offsets):
+    def flaky_commit(offsets, timeout_ms=None):
         attempts.append(1)
         if len(attempts) < 3:
             raise RuntimeError("broker gone")
-        real_commit(offsets)
+        real_commit(offsets, timeout_ms)
 
     fake.commit = flaky_commit
     run_until(make_consumer(store, fake, stop), lambda: fake.commits)

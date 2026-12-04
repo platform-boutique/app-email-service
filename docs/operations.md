@@ -11,7 +11,7 @@ grpcurl -plaintext localhost:8080 list
 
 ## Shutdown
 
-`SIGTERM` and `SIGINT` are handled, also as PID 1. The Kafka consumer (if on) finishes and commits its current message and closes (bounded at 2 s, in parallel with the drain; a stuck consumer thread is abandoned and its message is redelivered). The server stops accepting RPCs and gives in-flight ones up to 2 s (`server.stop(2)`). Telemetry is flushed, bounded at 2 s, also when the collector is unreachable, and the process exits 0. The worst case is 4 s, which fits a termination grace period of 5 s. `docker stop` of this image with the OTLP and Pyroscope addresses pointed at an address that never answers took 2.0 s and the exit code was 0 (2026-11-22, Kafka off). `telemetry.shutdown()` waits for its flush for exactly its deadline: measured 2.00-2.01 s against an unreachable collector; an earlier note of 5-6 s did not reproduce.
+`SIGTERM` and `SIGINT` are handled, also as PID 1. Work in flight (RPCs, the consumer's current record, a running SES call) gets one window of 7.5 s; then telemetry is flushed (at most 2 s, also when the collector is unreachable), the database pool is closed (0.2 s) and the process exits 0, within 10 s in the worst case. What did not finish is redelivered (consumer) or ends as `unknown` (SES send). Kubernetes: `terminationGracePeriodSeconds` 20 with a 5 s preStop sleep.
 
 ## Scaling and replicas
 

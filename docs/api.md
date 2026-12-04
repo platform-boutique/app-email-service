@@ -39,7 +39,7 @@ Active only when `KAFKA_BROKERS` is non-empty. Event format: a JSON object with 
 | Commit fails | Retried with backoff; after a rebalance the record is simply redelivered (idempotent) |
 | Broker not reachable at start / later | The client is created in a loop (2 s bootstrap timeout, backoff 1 s .. 30 s, `info` log on the first and every 10th attempt) and reconnects on its own; gRPC and health are unaffected (health stays `SERVING`) |
 | Topic does not exist yet | `info` log once, waits; the topic is picked up at the next metadata refresh (`metadata_max_age_ms` = 30 s). The consumer **never creates topics** (`allow_auto_create_topics=False`): the platform declares it |
-| `SIGTERM` | The current message is finished and committed, the consumer leaves the group and closes, the process exits `0` (see shutdown below) |
+| `SIGTERM` | The current record is finished and committed, the consumer leaves the group and closes, the process exits `0`; anything still running after the 7.5 s window is abandoned and redelivered (see shutdown) |
 
 Neither the consumer nor the gRPC path logs the recipient or the address (the gRPC path logs `order=<id>`). Library log lines, the Kafka client's included, go through the same JSON format (warnings and errors only), identical lines are rate limited to one per minute. Counts are also metrics, pushed over OTLP like the RPC metrics (this service has no `/metrics`): `email_events_processed_total{outcome}` (`stored`, `duplicate`, `skipped`; all three start at 0) and `kafka_consumer_lag`, see Observability. Records that fail and are retried are not counted (they are `error` log lines).
 

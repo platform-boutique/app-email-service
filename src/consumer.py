@@ -44,6 +44,9 @@ def topic_name(prefix: str | None) -> str:
     return prefix + TOPIC
 
 
+COMMIT_TIMEOUT_MS = 5000  # one attempt at an offset commit; then it is retried (not the client's 15 s per attempt)
+CLOSE_TIMEOUT_MS = 2000  # leaving the group at shutdown
+
 EVENT_TYPE = "order.placed"
 SUPPORTED_SCHEMA_VERSION = 1
 
@@ -293,7 +296,7 @@ class OrdersPlacedConsumer:
         meta = OffsetAndMetadata(pos.offset + 1, "", getattr(record, "leader_epoch", None) or -1)
         while True:
             try:
-                consumer.commit({TopicPartition(pos.topic, pos.partition): meta})
+                consumer.commit({TopicPartition(pos.topic, pos.partition): meta}, timeout_ms=COMMIT_TIMEOUT_MS)
                 return True
             except CommitFailedError:
                 # The group was rebalanced under us: the partition is re-read from the last commit (idempotent).
@@ -362,7 +365,7 @@ class OrdersPlacedConsumer:
         finally:
             self._lag = {}  # the partitions are given up: no stale series
             try:
-                consumer.close(autocommit=False)
+                consumer.close(autocommit=False, timeout_ms=CLOSE_TIMEOUT_MS)
             except Exception as err:
                 logger.warning(f"closing the kafka consumer failed ({type(err).__name__})")
             logger.info("kafka consumer stopped")

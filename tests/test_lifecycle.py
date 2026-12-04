@@ -169,7 +169,7 @@ def _free_port():
 
 def test_shutdown_is_bounded_when_the_collector_is_unreachable():
     """Telemetry on, nobody listening: exporter retries must not keep the process alive (it used to take ~20 s)."""
-    assert telemetry.SHUTDOWN_TIMEOUT_SECONDS <= 2  # the default: 2 s drain + 2 s flush stay under CODE-04's 10 s
+    assert telemetry.SHUTDOWN_TIMEOUT_SECONDS <= 2  # the default: 7.5 s drain + 2 s flush stay under CODE-04's 10 s
     code = (
         "import telemetry; from opentelemetry import trace; "
         "assert telemetry.TELEMETRY_ENABLED; "

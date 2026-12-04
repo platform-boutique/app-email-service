@@ -106,9 +106,12 @@ class HealthServicer(health_pb2_grpc.HealthServicer):
 # ---------------------------------------------------------------------------
 
 
-# Seconds in-flight RPCs get to finish after SIGTERM before they are cancelled. Drain (2 s) plus the telemetry
-# flush (at most 2 s) stays inside the charts' terminationGracePeriodSeconds: 5.
-SHUTDOWN_GRACE_SECONDS = 2
+# Seconds the work in flight gets after SIGTERM: RPCs (before they are cancelled), the consumer's current record and
+# the SES call that is running (all in parallel, one window). The longest of these is a call to SES (2 s connect + 5 s
+# read); a store (5 s) fits too. With the telemetry flush (at most 2 s) and closing the pool (0.2 s) the process is gone
+# within 10 s of SIGTERM (CODE-04). The pod's terminationGracePeriodSeconds has to cover that plus the preStop sleep.
+SHUTDOWN_GRACE_SECONDS = 7.5
+STORE_CLOSE_SECONDS = 0.2
 
 # Waits between attempts to reach the mailbox database at start (doubling up to the maximum).
 PREPARE_BACKOFF_SECONDS = (1.0, 10.0)
@@ -128,13 +131,17 @@ def install_signal_handlers(stop_event: threading.Event) -> None:
 def shutdown(server, workers=None, grace: float = SHUTDOWN_GRACE_SECONDS) -> None:
     """Stop accepting RPCs, let in-flight ones finish for up to `grace` seconds, then flush telemetry.
 
-    The background work (already told to stop through stop_event) finishes in parallel and gets the same `grace`:
-    the consumer finishes its current message, commits and closes. After that its daemon thread is abandoned (the
-    message is redelivered).
+    The background work (already told to stop through stop_event) finishes in parallel within the same `grace`:
+    the consumer finishes its current message, commits and closes; the SES sender finishes its call and records the
+    result. After that the daemon threads are abandoned: an uncommitted record is redelivered, an unrecorded send
+    expires into 'unknown'.
     """
     stopped = server.stop(grace)
     if workers is not None and not workers.join(grace):
-        logger.warning("the background work did not stop in time, leaving it (an unfinished record is redelivered)")
+        logger.warning(
+            "the background work did not stop in time, leaving it (an uncommitted record is redelivered,"
+            " a send without a recorded result becomes 'unknown')"
+        )
     stopped.wait()
     logger.info("EmailService stopped")
     telemetry.shutdown()
@@ -296,7 +303,7 @@ def main() -> int:
 
     stop_event.wait()
     shutdown(server, workers)
-    store.close()
+    store.close(timeout=STORE_CLOSE_SECONDS)
     return 1 if workers.failed else 0
 
 
