@@ -107,6 +107,36 @@ def test_the_real_client_accepts_the_options_and_never_asks_for_topic_creation(s
     assert seen.get("security_protocol") == ("SASL_SSL" if secure else None)
 
 
+@pytest.mark.parametrize(
+    "security, hinted",
+    [
+        ({}, None),
+        ({"security_protocol": "SSL"}, "KAFKA_SSL_CA_FILE and the broker log"),
+        ({"security_protocol": "SASL_SSL", "sasl_plain_password": "s3cretpassword"}, "KAFKA_SASL_PASSWORD"),
+    ],
+)
+def test_a_secured_connection_that_keeps_failing_warns_what_to_check(store, caplog, security, hinted):
+    stop, attempts = threading.Event(), []
+
+    def factory():
+        attempts.append(1)
+        if len(attempts) == 5:
+            stop.set()
+        raise OSError("no brokers available")
+
+    consumer = OrdersPlacedConsumer(
+        ["b:9092"], "g", store, stop, consumer_factory=factory, security=security, backoff_initial=0.001
+    )
+    with caplog.at_level(logging.INFO, logger="email-service"):
+        consumer.run()
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    if hinted is None:
+        assert warnings == []  # plaintext: as before
+    else:
+        assert len(warnings) == 1 and "(attempt 3)" in warnings[0] and hinted in warnings[0]
+    assert "s3cretpassword" not in caplog.text
+
+
 _AUTH = "<KafkaConnection>: SaslAuthenticate failed: SaslAuthenticationFailedError"
 _CERT = "<KafkaSSLTransport [b:9092]>: handshake: CERTIFICATE_VERIFY_FAILED"
 _NOISE = "<KafkaSSLTransport [b:9092]>: socket disconnected"

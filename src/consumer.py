@@ -54,6 +54,8 @@ SUPPORTED_SCHEMA_VERSION = 1
 STORED = "stored"
 DUPLICATE = "duplicate"
 SKIPPED = "skipped"
+# with TLS or SASL the third failed connection attempt is a warning that names the settings to check
+SECURED_HINT_ATTEMPT = 3
 
 
 class KafkaNetworkNoise(logging.Filter):
@@ -270,6 +272,13 @@ class OrdersPlacedConsumer:
         """Sleep that wakes up on shutdown. True when we should stop."""
         return self.stop_event.wait(seconds)
 
+    def _login_hint(self) -> str:
+        """The client often gets no reason from the broker (a refused password is a lost connection to it)."""
+        names = ["KAFKA_BROKERS", "KAFKA_SSL_CA_FILE"]
+        if self._security.get("security_protocol", "").startswith("SASL_"):
+            names += ["KAFKA_SASL_MECHANISM", "KAFKA_SASL_USERNAME", "KAFKA_SASL_PASSWORD"]
+        return f"a refused login can look like this, check {', '.join(names)} and the broker log"
+
     def _connect(self):
         backoff = Backoff(self._backoff_initial, self._backoff_max)
         attempt = 0
@@ -281,8 +290,11 @@ class OrdersPlacedConsumer:
                 logger.info(f"kafka consumer started group={self.group_id} topic={self.topic}")
                 return consumer
             except Exception as err:  # broker not there (yet): keep trying, never crash-loop
-                if attempt == 1 or attempt % 10 == 0:
-                    logger.info(f"kafka not reachable yet ({type(err).__name__}), retrying (attempt {attempt})")
+                message = f"kafka not reachable yet ({type(err).__name__}), retrying (attempt {attempt})"
+                if self._security and (attempt == SECURED_HINT_ATTEMPT or attempt % 10 == 0):
+                    logger.warning(f"{message}; {self._login_hint()}")
+                elif attempt == 1 or attempt % 10 == 0:
+                    logger.info(message)
                 if self._wait(backoff.next()):
                     break
         return None

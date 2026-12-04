@@ -86,9 +86,13 @@ grpcurl -plaintext -proto proto/mailbox.proto -d '{"email_id": "<id from the lis
 │   ├── consumer.py      # orders.placed consumer (kafka-python): parse/skip rules, retry, manual commit
 │   ├── mailbox_store.py # Postgres mailbox (psycopg 3 pool, versioned migrations, bounded operations), idempotent by event_id
 │   ├── mailbox_service.py # MailboxService servicer
+│   ├── ses_sender.py    # optional sending through Amazon SES: allowlist, send queue in Postgres, one thread per process
+│   ├── kafka_settings.py # Kafka TLS and SASL/SCRAM from the environment
 │   ├── telemetry.py     # telemetry contract, resource attributes, OTel traces/metrics/logs, Pyroscope, bounded shutdown
 │   ├── logsetup.py      # JSON log formatter (shared field set, trace ids), LOG_LEVEL, JSON excepthooks
 │   ├── kafka_trace.py   # traceparent from record.headers -> CONSUMER span
+│   ├── redaction.py     # removes e-mail addresses and connection-string passwords from log records
+│   ├── runtime_metrics.py # process metrics (standard library only)
 │   ├── generated/       # protoc output (git: only __init__.py; real stubs are built in Docker)
 │   └── __init__.py
 ├── templates/confirmation.html     # Jinja2 order-confirmation template (inline styles only)
