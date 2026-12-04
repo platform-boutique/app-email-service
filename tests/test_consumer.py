@@ -3,7 +3,6 @@
 import json
 import logging
 import signal
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -24,6 +23,7 @@ from consumer import (
     parse_event,
     topic_name,
 )
+from mailbox_store import InvalidMail, MailboxError
 from tests.conftest import event_bytes, make_event
 from tests.test_lifecycle import _clean_env, _free_port, app_dir  # noqa: F401  (app_dir is a fixture)
 
@@ -113,11 +113,20 @@ class TestHandle:
 
     def test_database_error_is_transient(self):
         class Broken:
-            def add(self, *a):
-                raise sqlite3.OperationalError("database is locked")
+            def add(self, *a, **kw):
+                raise MailboxError("OperationalError: connection refused")
 
         with pytest.raises(TransientError):
             handle_message(Broken(), POS, event_bytes())
+
+    def test_a_mail_the_database_refuses_is_skipped_not_retried(self, caplog):
+        class Refusing:
+            def add(self, *a, **kw):
+                raise InvalidMail("DataError")
+
+        with caplog.at_level(logging.ERROR, logger="email-service"):
+            assert handle_message(Refusing(), POS, event_bytes()) == SKIPPED
+        assert "order=ORD-123" in caplog.text and "customer@example.com" not in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -202,11 +211,11 @@ def test_transient_store_failure_is_retried_never_skipped_and_commits_only_after
     fake = FakeKafka([event_bytes("A")])
     real_add, calls = store.add, []
 
-    def flaky(*args):
+    def flaky(*args, **kw):
         calls.append(1)
         if len(calls) < 4:
-            raise sqlite3.OperationalError("database is locked")
-        return real_add(*args)
+            raise MailboxError("OperationalError: connection refused")
+        return real_add(*args, **kw)
 
     store.add = flaky
     c = make_consumer(store, fake, stop)
@@ -237,9 +246,9 @@ def test_stop_while_the_database_is_down_returns_quickly_without_commit_or_skip(
 
     failed = threading.Event()
 
-    def down(*args):
+    def down(*args, **kw):
         failed.set()
-        raise sqlite3.OperationalError("disk I/O error")
+        raise MailboxError("OperationalError: connection refused")
 
     store.add = down
     c = OrdersPlacedConsumer(
@@ -351,7 +360,7 @@ class LogTail:
         return list(self.lines)
 
 
-def test_kafka_down_keeps_health_serving_and_sigterm_exits_0_quickly(app_dir, tmp_path):  # noqa: F811
+def test_kafka_down_keeps_health_serving_and_sigterm_exits_0_quickly(app_dir, pg_url):  # noqa: F811
     import grpc
     from grpc_health.v1 import health_pb2, health_pb2_grpc
 
@@ -363,7 +372,7 @@ def test_kafka_down_keeps_health_serving_and_sigterm_exits_0_quickly(app_dir, tm
             PORT=str(port),
             PYTHONUNBUFFERED="1",
             KAFKA_BROKERS=f"127.0.0.1:{_free_port()}",  # nothing listens there
-            MAILBOX_DB=str(tmp_path / "mailbox.db"),
+            DATABASE_URL=pg_url,
         ),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -376,7 +385,7 @@ def test_kafka_down_keeps_health_serving_and_sigterm_exits_0_quickly(app_dir, tm
             # the consumer is in its connect/backoff loop once it says so (no guessing with a sleep)
             assert tail.wait_for("not reachable yet"), "the consumer never reported the missing broker"
             health = health_pb2_grpc.HealthStub(channel).Check(health_pb2.HealthCheckRequest(), timeout=30)
-            assert health.status == health_pb2.HealthCheckResponse.SERVING
+            assert health.status == health_pb2.HealthCheckResponse.SERVING  # the mailbox is ready, Kafka does not count
         proc.send_signal(signal.SIGTERM)
         started = time.monotonic()
         proc.wait(timeout=30)
@@ -553,7 +562,11 @@ def test_consumer_subscribes_to_the_given_topic(store):
     assert make_consumer(store, FakeKafka([]), threading.Event()).topic == "orders.placed"  # default unchanged
 
 
-def _start_server(app_dir, tmp_path, **env):  # noqa: F811
+# nothing listens on port 1: the mailbox never gets ready, which the start of the consumer settings does not need
+NO_DATABASE = "postgres://email:secret@127.0.0.1:1/email"
+
+
+def _start_server(app_dir, **env):  # noqa: F811
     return subprocess.Popen(
         [sys.executable, "src/server.py"],
         cwd=app_dir,
@@ -561,7 +574,7 @@ def _start_server(app_dir, tmp_path, **env):  # noqa: F811
             PORT=str(_free_port()),
             PYTHONUNBUFFERED="1",
             KAFKA_BROKERS=f"127.0.0.1:{_free_port()}",  # nothing listens there
-            MAILBOX_DB=str(tmp_path / "mailbox.db"),
+            DATABASE_URL=NO_DATABASE,
             **env,
         ),
         stdout=subprocess.PIPE,
@@ -570,8 +583,8 @@ def _start_server(app_dir, tmp_path, **env):  # noqa: F811
     )
 
 
-def test_invalid_topic_prefix_stops_the_start_with_a_json_error(app_dir, tmp_path):  # noqa: F811
-    proc = _start_server(app_dir, tmp_path, KAFKA_TOPIC_PREFIX="dev/x")
+def test_invalid_topic_prefix_stops_the_start_with_a_json_error(app_dir):  # noqa: F811
+    proc = _start_server(app_dir, KAFKA_TOPIC_PREFIX="dev/x")
     try:
         stdout, stderr = proc.communicate(timeout=120)
     finally:
@@ -583,8 +596,8 @@ def test_invalid_topic_prefix_stops_the_start_with_a_json_error(app_dir, tmp_pat
     assert records and records[-1]["severity"] == "error" and "KAFKA_TOPIC_PREFIX" in records[-1]["error"]
 
 
-def test_topic_prefix_is_used_by_the_started_consumer(app_dir, tmp_path):  # noqa: F811
-    proc = _start_server(app_dir, tmp_path, KAFKA_TOPIC_PREFIX="dev.")
+def test_topic_prefix_is_used_by_the_started_consumer(app_dir):  # noqa: F811
+    proc = _start_server(app_dir, KAFKA_TOPIC_PREFIX="dev.")
     tail = LogTail(proc.stdout)
     try:
         assert tail.wait_for("consuming dev.orders.placed from"), "".join(tail.lines)

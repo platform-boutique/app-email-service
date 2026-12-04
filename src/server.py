@@ -3,9 +3,9 @@
 import logging
 import os
 import signal
-import sqlite3
 import sys
 import threading
+import time
 from concurrent import futures
 
 import logsetup
@@ -32,10 +32,10 @@ from jinja2 import TemplateError  # noqa: E402
 # Imported after the logger exists: these modules log through it. Importing telemetry (directly or through
 # mailbox_service) patches grpc.server before create_server() runs.
 import telemetry  # noqa: E402
-from consumer import OrdersPlacedConsumer, RepeatFilter, topic_name  # noqa: E402
+from consumer import Backoff, OrdersPlacedConsumer, RepeatFilter, topic_name  # noqa: E402
 from generated import email_pb2, email_pb2_grpc, mailbox_pb2, mailbox_pb2_grpc  # noqa: E402
 from mailbox_service import MailboxServicer  # noqa: E402
-from mailbox_store import MailboxStore  # noqa: E402
+from mailbox_store import ConfigError, MailboxError, MailboxStore, NoMailbox, SchemaError  # noqa: E402
 from rendering import render_html  # noqa: E402
 from telemetry import start_rpc_metrics  # noqa: E402
 
@@ -89,10 +89,17 @@ class EmailServiceServicer(email_pb2_grpc.EmailServiceServicer):
 
 
 class HealthServicer(health_pb2_grpc.HealthServicer):
+    """NOT_SERVING until the mailbox is ready (connected and migrated), SERVING from then on.
+
+    It does not look at the database or Kafka afterwards: an outage of either must not take the pods out of rotation.
+    """
+
+    def __init__(self, ready=lambda: True):
+        self._ready = ready
+
     def Check(self, request, context):
-        return health_pb2.HealthCheckResponse(
-            status=health_pb2.HealthCheckResponse.SERVING,
-        )
+        status = health_pb2.HealthCheckResponse
+        return status(status=status.SERVING if self._ready() else status.NOT_SERVING)
 
 
 # ---------------------------------------------------------------------------
@@ -104,7 +111,8 @@ class HealthServicer(health_pb2_grpc.HealthServicer):
 # flush (at most 2 s) stays inside the charts' terminationGracePeriodSeconds: 5.
 SHUTDOWN_GRACE_SECONDS = 2
 
-DEFAULT_MAILBOX_DB = "/data/mailbox.db"
+# Waits between attempts to reach the mailbox database at start (doubling up to the maximum).
+PREPARE_BACKOFF_SECONDS = (1.0, 10.0)
 
 
 def install_signal_handlers(stop_event: threading.Event) -> None:
@@ -118,29 +126,84 @@ def install_signal_handlers(stop_event: threading.Event) -> None:
     signal.signal(signal.SIGINT, _handler)
 
 
-def shutdown(server, consumer=None, grace: float = SHUTDOWN_GRACE_SECONDS) -> None:
+def shutdown(server, workers=None, grace: float = SHUTDOWN_GRACE_SECONDS) -> None:
     """Stop accepting RPCs, let in-flight ones finish for up to `grace` seconds, then flush telemetry.
 
-    The consumer (already told to stop through stop_event) finishes its current message, commits and closes in
-    parallel; it gets the same `grace`, after that the daemon thread is abandoned (its message is redelivered).
+    The background work (already told to stop through stop_event) finishes in parallel and gets the same `grace`:
+    the consumer finishes its current message, commits and closes. After that its daemon thread is abandoned (the
+    message is redelivered).
     """
     stopped = server.stop(grace)
-    if consumer is not None and not consumer.join(grace):
-        logger.warning("the kafka consumer did not stop in time, leaving it (its message will be redelivered)")
+    if workers is not None and not workers.join(grace):
+        logger.warning("the background work did not stop in time, leaving it (an unfinished record is redelivered)")
     stopped.wait()
     logger.info("EmailService stopped")
     telemetry.shutdown()
 
 
-def create_server(store: MailboxStore) -> grpc.Server:
-    """The gRPC server with every service on one port: EmailService, MailboxService and Health (not bound yet).
+class MailboxWorkers:
+    """Gets the mailbox ready (retrying while the database is away) and then starts what needs it.
 
-    Health is static SERVING and does not look at Kafka: a broker outage must not take the pod out of rotation.
+    The gRPC server is already up while this runs: SendOrderConfirmation needs no database.
     """
+
+    def __init__(self, store, workers, stop_event: threading.Event, backoff=PREPARE_BACKOFF_SECONDS):
+        self._store, self._workers, self._stop = store, [w for w in workers if w is not None], stop_event
+        self._backoff = backoff
+        self._thread: threading.Thread | None = None
+        self.failed = False  # True: the mailbox can never become ready, the process has to exit with an error
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="mailbox-workers", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            if not self._prepare():
+                return
+        except SchemaError as err:
+            logger.error("the mailbox database cannot be used", extra={"error": str(err)})
+            self.failed = True
+            self._stop.set()
+            return
+        for worker in self._workers:
+            if not self._stop.is_set():
+                worker.start()
+
+    def _prepare(self) -> bool:
+        if self._store.ready:
+            return True
+        backoff = Backoff(*self._backoff)
+        while not self._stop.is_set():
+            try:
+                version = self._store.prepare()
+                logger.info(f"mailbox ready, database schema version {version}")
+                return True
+            except MailboxError as err:
+                delay = backoff.next()
+                logger.error(
+                    f"the mailbox database is not usable yet, retrying in {delay:.0f}s", extra={"error": str(err)}
+                )
+                self._stop.wait(delay)
+        return False
+
+    def join(self, timeout: float) -> bool:
+        """Wait for everything to finish, all within `timeout` seconds. True when nothing is left running."""
+        deadline = time.monotonic() + timeout
+        if self._thread is not None:
+            self._thread.join(timeout)
+            if self._thread.is_alive():
+                return False
+        done = [worker.join(max(deadline - time.monotonic(), 0)) for worker in self._workers]
+        return all(done)
+
+
+def create_server(store: MailboxStore) -> grpc.Server:
+    """The gRPC server with every service on one port: EmailService, MailboxService and Health (not bound yet)."""
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=10))
     email_pb2_grpc.add_EmailServiceServicer_to_server(EmailServiceServicer(), server)
     mailbox_pb2_grpc.add_MailboxServiceServicer_to_server(MailboxServicer(store), server)
-    health_pb2_grpc.add_HealthServicer_to_server(HealthServicer(), server)
+    health_pb2_grpc.add_HealthServicer_to_server(HealthServicer(lambda: store.ready), server)
     enable_reflection(server)
     return server
 
@@ -161,35 +224,32 @@ def kafka_brokers(environ=os.environ) -> list[str]:
     return [b.strip() for b in environ.get("KAFKA_BROKERS", "").split(",") if b.strip()]
 
 
-def open_store(path: str, kafka_on: bool) -> MailboxStore:
-    """Open the mailbox. With Kafka on an unusable MAILBOX_DB is fatal (the consumer could not store anything).
-    With Kafka off the service must behave as before, so it falls back to an empty in-memory mailbox."""
-    try:
-        return MailboxStore(path)
-    except (OSError, sqlite3.Error) as err:
-        if kafka_on:
-            logger.error(f"cannot open the mailbox database {path}", extra={"error": str(err)})
-            raise
-        logger.warning(
-            f"cannot open the mailbox database {path} ({err}); Kafka is off, using an empty in-memory mailbox"
-        )
-        return MailboxStore(":memory:")
+def open_store(url: str, kafka_on: bool):
+    """The mailbox for DATABASE_URL (not connected yet). Without a URL: an error with Kafka on (the consumer could not
+    store anything), else an always empty mailbox. Raises ConfigError."""
+    url = url.strip()
+    if url:
+        return MailboxStore(url)
+    if kafka_on:
+        raise ConfigError("DATABASE_URL is required when KAFKA_BROKERS is set")
+    logger.info("DATABASE_URL is empty: there is no mailbox, nothing is stored")
+    return NoMailbox()
 
 
 def main() -> int:
     port = os.environ.get("PORT", "8080")
     brokers = kafka_brokers()
     topic = None
-    if brokers:
-        try:
+    try:
+        if brokers:
             topic = topic_name(os.environ.get("KAFKA_TOPIC_PREFIX"))
-        except ValueError as err:
-            logger.error("invalid configuration", extra={"error": str(err)})
-            return 1
+        store = open_store(os.environ.get("DATABASE_URL", ""), kafka_on=bool(brokers))
+    except ValueError as err:
+        logger.error("invalid configuration", extra={"error": str(err)})
+        return 1
     stop_event = threading.Event()
     install_signal_handlers(stop_event)
 
-    store = open_store(os.environ.get("MAILBOX_DB", DEFAULT_MAILBOX_DB), kafka_on=bool(brokers))
     server = create_server(store)
     server.add_insecure_port(f"[::]:{port}")
     server.start()
@@ -209,15 +269,16 @@ def main() -> int:
         group = os.environ.get("KAFKA_CONSUMER_GROUP") or "email-service"
         consumer = OrdersPlacedConsumer(brokers, group, store, stop_event, topic=topic)
         consumer.register_metrics(telemetry.meter)
-        consumer.start()
         logger.info(f"consuming {topic} from {','.join(brokers)} as group {group}")
     else:
         logger.info("KAFKA_BROKERS is empty: the orders.placed consumer is off")
+    workers = MailboxWorkers(store, [consumer], stop_event)
+    workers.start()  # waits for the database, then starts the consumer
 
     stop_event.wait()
-    shutdown(server, consumer)
+    shutdown(server, workers)
     store.close()
-    return 0
+    return 1 if workers.failed else 0
 
 
 if __name__ == "__main__":

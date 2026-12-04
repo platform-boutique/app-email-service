@@ -2,9 +2,9 @@
 
 Rules: consumer group, earliest offset for a new group, offsets committed by hand and
 only after the mail is stored (at-least-once; the store is idempotent by event_id), a topic or broker that is not
-there yet is waited for, malformed JSON / unsupported schema are skipped with a warning (never the payload in the
-log), a transient failure (the database) is retried with backoff and never skipped, SIGTERM (stop_event) finishes the
-current message, commits, closes the consumer and returns.
+there yet is waited for (the consumer never creates topics), malformed JSON / unsupported schema are skipped with a
+warning (never the payload in the log), a transient failure (the database) is retried with backoff and never skipped,
+SIGTERM (stop_event) finishes the current message, commits, closes the consumer and returns.
 
 The Kafka client is kafka-python (pure Python: there is no musllinux wheel for confluent-kafka and the image is
 python:3.12-alpine). The consumer runs in its own thread; kafka-python's heartbeats run in a background thread of
@@ -14,7 +14,6 @@ its own, so a slow message does not cost the group membership.
 import json
 import logging
 import re
-import sqlite3
 import threading
 import time
 from dataclasses import dataclass
@@ -22,7 +21,7 @@ from dataclasses import dataclass
 from jinja2 import TemplateError
 
 from kafka_trace import consumer_span
-from mailbox_store import MailboxStore
+from mailbox_store import InvalidMail, MailboxError, MailboxStore
 from rendering import EventError, order_view_from_event, render_html, render_text, subject_for
 
 logger = logging.getLogger("email-service")
@@ -129,8 +128,12 @@ def handle_message(store: MailboxStore, pos: Position, value: bytes | None) -> s
         return SKIPPED
     try:
         mail_id = store.add(event["event_id"], order_id, event["email"], subject_for(order_id), html, text)
-    except sqlite3.Error as err:
-        raise TransientError(f"mailbox: {type(err).__name__}: {err}") from err
+    except InvalidMail as err:
+        # deterministic as well: the database refuses this mail every time
+        logger.error(f"skipping record {pos} order={order_id}: the mailbox cannot hold this mail ({err})")
+        return SKIPPED
+    except MailboxError as err:
+        raise TransientError(f"mailbox: {err}") from err
     if mail_id is None:
         logger.info(f"duplicate event for order={order_id} at {pos}, mail already stored")
         return DUPLICATE
@@ -246,7 +249,7 @@ class OrdersPlacedConsumer:
             client_id="email-service",
             enable_auto_commit=False,
             auto_offset_reset="earliest",  # a new group starts at the beginning of the topic
-            allow_auto_create_topics=True,
+            allow_auto_create_topics=False,  # topics are declared by the platform; no create right is needed
             max_poll_records=1,  # one message at a time: handle, store, commit
             session_timeout_ms=10000,
             heartbeat_interval_ms=3000,

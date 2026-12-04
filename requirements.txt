@@ -62,6 +62,12 @@ protobuf==6.33.6
     #   grpcio-reflection
     #   grpcio-tools
     #   opentelemetry-proto
+psycopg==3.3.9
+    # via -r requirements.in
+psycopg-binary==3.3.9
+    # via psycopg
+psycopg-pool==3.3.3
+    # via -r requirements.in
 pyroscope-io==1.4.0
     # via -r requirements.in
 setuptools==84.2.1
@@ -75,6 +81,7 @@ typing-extensions==4.15.0
     #   opentelemetry-exporter-otlp-proto-grpc
     #   opentelemetry-sdk
     #   opentelemetry-semantic-conventions
+    #   psycopg-pool
 wrapt==1.17.3
     # via
     #   opentelemetry-instrumentation

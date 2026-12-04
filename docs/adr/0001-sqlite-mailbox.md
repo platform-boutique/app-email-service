@@ -1,6 +1,6 @@
 # 1. The mailbox is a SQLite file
 
-Status: accepted (owner decision 2026-11-22).
+Status: superseded by [ADR 3](0003-postgres-mailbox.md) (2026-12-04). Kept as history; nothing below describes the current service.
 
 ## Context
 

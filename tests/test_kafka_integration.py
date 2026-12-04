@@ -1,6 +1,6 @@
-"""Consumer against a real Kafka broker (a throwaway apache/kafka container). NOT part of the normal run.
+"""Consumer against a real Kafka broker and a real Postgres (throwaway containers). NOT part of the normal run.
 
-    KAFKA_INTEGRATION=1 pytest tests/test_kafka_integration.py
+    KAFKA_INTEGRATION=1 PG_INTEGRATION=1 pytest tests/test_kafka_integration.py
 
 The test starts and removes its own container (`d3-kafka-<pid>`, 768 MB, port 127.0.0.1:19093) with docker, so it needs
 a docker CLI and the image `apache/kafka:4.3.2`. The host clock of the dev machine jumps: every wait has a generous
@@ -71,6 +71,12 @@ class Broker:
 
     def stop(self):
         subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
+
+
+@pytest.fixture()
+def store(pg_store):
+    """The real mailbox: event to Postgres row."""
+    return pg_store
 
 
 @pytest.fixture(scope="module")

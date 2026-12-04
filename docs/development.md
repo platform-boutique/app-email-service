@@ -39,15 +39,19 @@ pytest                        # tests (pytest.ini sets pythonpath=src)
 # tests/test_lifecycle.py compiles the proto into a temp dir itself (needs grpcio-tools from requirements.txt), starts
 # the real server with every telemetry variable unset, checks the JSON log lines and that SIGTERM exits 0
 # the mailbox tests compile both protos into a temp dir too (the `stubs` fixture), so `pytest` needs no generated stubs
+# tests that need a real Postgres are skipped unless asked for; PG_INTEGRATION=1 starts and removes its own
+# postgres:17-alpine container (needs docker), or point TEST_DATABASE_URL at a server where the user may create databases:
+PG_INTEGRATION=1 pytest
 # integration tests against a real broker are skipped unless asked for; they start and remove their own
-# apache/kafka:4.3.2 container on 127.0.0.1:19093 (needs docker and the image):
-KAFKA_INTEGRATION=1 pytest tests/test_kafka_integration.py
+# apache/kafka:4.3.2 container on 127.0.0.1:19093 (needs docker and the image); they store into a real Postgres:
+KAFKA_INTEGRATION=1 PG_INTEGRATION=1 pytest tests/test_kafka_integration.py
 ruff check . && ruff format --check .      # lint (line length 120)
 
 docker build -t email-service .
 docker run --rm -p 8080:8080 email-service
-# with a mailbox volume and a broker (KAFKA_BROKERS empty = Kafka off)
-docker run --rm -p 8080:8080 -v email-mailbox:/data -e KAFKA_BROKERS=host.docker.internal:9092 email-service
+# with a database and a broker (KAFKA_BROKERS empty = Kafka off)
+docker run --rm -p 8080:8080 -e KAFKA_BROKERS=host.docker.internal:9092 \
+  -e DATABASE_URL='postgres://email:email@host.docker.internal:5432/email?sslmode=disable' email-service
 ```
 
 To regenerate pinned deps: `uv pip compile requirements.in -o requirements.txt` (the lockfile header shows `uv` was used).
@@ -80,7 +84,7 @@ grpcurl -plaintext -proto proto/mailbox.proto -d '{"email_id": "<id from the lis
 │   ├── server.py        # gRPC server (10-thread pool), EmailService + MailboxService + Health on one port, JSON logs, SIGTERM
 │   ├── rendering.py     # Jinja2 rendering shared by the gRPC path and the consumer, event -> template view
 │   ├── consumer.py      # orders.placed consumer (kafka-python): parse/skip rules, retry, manual commit
-│   ├── mailbox_store.py # SQLite mailbox (stdlib sqlite3, WAL, one lock), idempotent by event_id
+│   ├── mailbox_store.py # Postgres mailbox (psycopg 3 pool, versioned migrations, bounded operations), idempotent by event_id
 │   ├── mailbox_service.py # MailboxService servicer
 │   ├── telemetry.py     # telemetry contract, resource attributes, OTel traces/metrics/logs, Pyroscope, bounded shutdown
 │   ├── logsetup.py      # JSON log formatter (shared field set, trace ids), LOG_LEVEL, JSON excepthooks

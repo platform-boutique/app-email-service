@@ -2,7 +2,7 @@
 
 A gRPC service that handles order-confirmation emails for the platform-demo e-commerce platform. **It still sends no real email** (no SMTP, no provider). It does two things:
 
-1. **Kafka path (new, optional):** with `KAFKA_BROKERS` set it consumes `order.placed` events from the topic `orders.placed`, renders the order-confirmation template, logs that a confirmation was "sent" and **stores the mail in a SQLite mailbox** (`MAILBOX_DB`). The mailbox is readable through a second gRPC service, `hipstershop.mailbox.MailboxService`, on the same port (the frontend shows it under `/emails`).
+1. **Kafka path (new, optional):** with `KAFKA_BROKERS` set it consumes `order.placed` events from the topic `orders.placed`, renders the order-confirmation template, logs that a confirmation was "sent" and **stores the mail in a Postgres mailbox** (`DATABASE_URL`). The mailbox is readable through a second gRPC service, `hipstershop.mailbox.MailboxService`, on the same port (the frontend shows it under `/emails`).
 2. **Direct path (unchanged):** `EmailService/SendOrderConfirmation`, used by `checkout-service` while Kafka is off: renders the template to prove the order data is valid, logs the request, writes nothing to the mailbox.
 
 With `KAFKA_BROKERS` empty (the default) the service behaves as before; the mailbox is then simply empty.
@@ -13,13 +13,13 @@ Part of the [platform-demo](https://github.com/platform-boutique) platform — m
 
 | | |
 |---|---|
-| **Language / runtime** | Python 3.12 in the image (3.13 pinned for local dev), `grpcio`, Jinja2, `kafka-python` (pure Python), stdlib `sqlite3` |
+| **Language / runtime** | Python 3.12 in the image (3.13 pinned for local dev), `grpcio`, Jinja2, `kafka-python` (pure Python), `psycopg` 3 with `psycopg-pool` |
 | **Image** | `mladenovskistefan/email-service` |
 | **Protocol / port** | gRPC (HTTP/2, plaintext) on `8080` |
 | **Metrics** | Pushed over OTLP/gRPC to Alloy → Mimir every 15 s (no scrape endpoint). Dashboard names: `rpc_server_duration_seconds_{bucket,count,sum}`, `rpc_server_requests_total`, `rpc_server_active_requests`, `build_info`, `python_*` runtime metrics |
-| **Health** | `grpc.health.v1.Health/Check` on `8080` — static `SERVING` |
-| **State** | SQLite mailbox file `MAILBOX_DB` (default `/data/mailbox.db`, WAL; a volume in compose). Empty and unused while Kafka is off |
-| **Depends on** | Optional: Kafka (`KAFKA_BROKERS`, topic `orders.placed`), OTLP collector, Pyroscope. The service starts, answers and stays healthy without any of them |
+| **Health** | `grpc.health.v1.Health/Check` on `8080`: `NOT_SERVING` until the mailbox database is connected and migrated, then `SERVING` (always `SERVING` without `DATABASE_URL`) |
+| **State** | Postgres mailbox (`DATABASE_URL`); the service itself keeps no state, so several replicas can run |
+| **Depends on** | Optional: Kafka (`KAFKA_BROKERS`, topic `orders.placed`) together with Postgres (`DATABASE_URL`), OTLP collector, Pyroscope. Without Kafka and without a database URL the service starts and answers |
 | **Called by** | `checkout-service` (`SendOrderConfirmation`, only while Kafka is off), `frontend` (`MailboxService`). Consumes `orders.placed` (published by checkout) |
 | **gRPC reflection** | Enabled (`grpcio-reflection`, v1alpha) for `EmailService`, `MailboxService` and `Health`: `grpcurl -plaintext localhost:8080 list` works without the proto files |
 
@@ -46,7 +46,7 @@ Package `hipstershop.mailbox`, service `MailboxService` ([`proto/mailbox.proto`]
 | `ListOrderEmails` | `{ repeated string order_ids }` | `{ repeated OrderEmail emails }` | The mails of the given orders, **newest first, without bodies** (`html_body` / `text_body` empty). Unknown ids give nothing; an empty request gives an empty list; empty and repeated ids are ignored; **more than 50 distinct ids = `INVALID_ARGUMENT`**. The caller (the frontend) must pass only order ids the visitor owns |
 | `GetOrderEmail` | `{ email_id, order_id }` | `OrderEmail` | One mail **with** bodies. Unknown id, empty ids and "the mail belongs to another order" all answer `NOT_FOUND` / `email not found` |
 
-Database errors answer `UNAVAILABLE`. The RPC metrics carry `rpc_service="hipstershop.mailbox.MailboxService"`.
+Database errors answer `UNAVAILABLE`; a read is bounded at 0.9 s (less when the RPC has less time left), below the callers' 1 to 1.5 s deadlines. The RPC metrics carry `rpc_service="hipstershop.mailbox.MailboxService"`.
 
 ### Kafka consumer (`orders.placed`)
 
@@ -56,13 +56,14 @@ Active only when `KAFKA_BROKERS` is non-empty. Event format: a JSON object with 
 |---|---|
 | New consumer group | Starts at the **earliest** offset |
 | Valid event | Render HTML (the same template and code as the gRPC path) and a plain-text twin, store the mail, log `A request to send order confirmation email for order=<id> has been received (orders.placed[<partition>]@<offset>).`, **then** commit the offset (manual commit, one record at a time) |
-| Same `event_id` again (republish, redelivery, rebalance) | `INSERT OR IGNORE` on the UNIQUE `event_id`: nothing new is stored, offset committed, `info` log "duplicate event" |
+| Same `event_id` again (republish, redelivery, rebalance, also on another replica) | `ON CONFLICT (event_id) DO NOTHING` on the UNIQUE `event_id`: nothing new is stored, offset committed, `info` log "duplicate event" |
 | Malformed JSON, not an object, `schema_version` missing/invalid/not 1, other `event_type`, missing `event_id` / `order_id` / `email` | `warn` log with topic/partition/offset and the reason (never the payload), record skipped and committed |
 | Event whose fields have the wrong types or cannot be rendered | `error` log with order id and offset, skipped (retrying cannot help) |
-| Database failure (locked, disk full, ...) | Retried in place with backoff 1 s .. 30 s, `error` log per attempt; **never skipped**, nothing committed until stored |
+| Database failure (unreachable, timeout, failover, ...) | Retried in place with backoff 1 s .. 30 s, `error` log per attempt; **never skipped**, nothing committed until stored |
+| A mail the database can never hold (a NUL byte, an over-long id; SQLSTATE classes 22, 23, 54) | `error` log with order id and offset, skipped (retrying cannot help) |
 | Commit fails | Retried with backoff; after a rebalance the record is simply redelivered (idempotent) |
 | Broker not reachable at start / later | The client is created in a loop (2 s bootstrap timeout, backoff 1 s .. 30 s, `info` log on the first and every 10th attempt) and reconnects on its own; gRPC and health are unaffected (health stays `SERVING`) |
-| Topic does not exist yet | `info` log once, waits; the topic is picked up at the next metadata refresh (`metadata_max_age_ms` = 30 s) |
+| Topic does not exist yet | `info` log once, waits; the topic is picked up at the next metadata refresh (`metadata_max_age_ms` = 30 s). The consumer **never creates topics** (`allow_auto_create_topics=False`): the platform declares it |
 | `SIGTERM` | The current message is finished and committed, the consumer leaves the group and closes, the process exits `0` (see shutdown below) |
 
 Neither the consumer nor the gRPC path logs the recipient or the address (the gRPC path logs `order=<id>`). The Kafka client's own log lines go through the same JSON format, identical lines are rate limited to one per minute. Counts are also metrics, pushed over OTLP like the RPC metrics (this service has no `/metrics`): `email_events_processed_total{outcome}` (`stored`, `duplicate`, `skipped`; all three start at 0) and `kafka_consumer_lag`, see Observability. Records that fail and are retried are not counted (they are `error` log lines).
@@ -88,11 +89,11 @@ Neither the consumer nor the gRPC path logs the recipient or the address (the gR
 | `KAFKA_BROKERS` | empty (Kafka off) | Comma separated bootstrap servers, e.g. `kafka:9092`. Empty or unset = the `orders.placed` consumer is off and the service behaves as before |
 | `KAFKA_CONSUMER_GROUP` | `email-service` | Consumer group of the consumer |
 | `KAFKA_TOPIC_PREFIX` | empty | Put in front of the topic name, `dev.` gives `dev.orders.placed`, so several environments can share one cluster; blanks around it are ignored. Letters, digits, `.`, `_`, `-` only; anything else (checked when `KAFKA_BROKERS` is set) stops the start with an error (exit 1, one JSON log line). Unset or empty: the topic is `orders.placed`, as before. Must be the same value in checkout-service and order-service, which build the topic name the same way |
-| `MAILBOX_DB` | `/data/mailbox.db` | SQLite file of the mailbox (its schema is versioned: forward-only migrations run at start, the version is in `PRAGMA user_version`; a database newer than the release is refused) (the image creates `/data` for uid 10001 and declares it a `VOLUME`); `:memory:` is allowed (tests). With Kafka on, a database that cannot be opened is fatal (exit 1); with Kafka off the service logs a warning and uses an empty in-memory mailbox instead |
+| `DATABASE_URL` | empty | Postgres connection string of the mailbox, e.g. `postgres://email:<password>@host:5432/email?sslmode=verify-full&sslrootcert=/path/ca.pem` (TLS and every other connection option come from the URL; percent-encode special characters of the password). **Required with `KAFKA_BROKERS` set** (else exit 1); with Kafka off and no URL there is no mailbox and the mailbox RPCs answer empty. The schema is versioned: forward-only migrations run at start (`schema_migrations` table, safe with several replicas starting at once); a database newer than the release stops the process. An unusable URL is exit 1; a database that is not there is waited for (health `NOT_SERVING` until the mailbox is ready). `connect_timeout` defaults to 5 s unless the URL sets it |
 
 Notes:
 
-- No secrets and no mail-server settings exist. Kafka runs without authentication or TLS (`PLAINTEXT`, local demo).
+- The only secrets are the password inside `DATABASE_URL` and, with SASL, the Kafka password. No mail-server settings exist.
 - Telemetry is **pushed**, not scraped: traces, metrics and logs share one OTLP/gRPC endpoint (Alloy); profiles go to Pyroscope (via Alloy). `service.instance.id` is the pod hostname, so replicas stay distinct in Mimir.
 - The former Prometheus endpoint (`METRICS_PORT`) no longer exists. Logs go to stdout as JSON lines and, with telemetry on, are additionally exported over OTLP with trace ids.
 - With everything unset the service starts with telemetry and profiling off: the OTel SDK and exporters are not even imported, the RPC metric instruments are API no-ops, and the startup line is `{"message":"starting", ... "telemetry":"telemetry off, profiling off"}` (tests run the real server and check it; not re-checked in the image).
@@ -105,7 +106,7 @@ Multi-stage [`Dockerfile`](Dockerfile):
 | Stage | Base | What happens |
 |---|---|---|
 | builder | `python:3.12-alpine` | installs `g++`/`linux-headers`, `pip install -r requirements.txt` (fully pinned), **compiles the protos** (`email.proto`, `mailbox.proto`) with `grpc_tools.protoc` into `generated/` and patches the relative import in `email_pb2_grpc.py` and `mailbox_pb2_grpc.py` (both import their `_pb2` module absolutely) |
-| runtime | `python:3.12-alpine` | copies site-packages, generated stubs (`/app/src/generated`), `src/`, `templates/`; creates `/data` owned by `10001:10001` (`VOLUME /data`, the mailbox); runs as non-root |
+| runtime | `python:3.12-alpine` | copies site-packages, generated stubs (`/app/src/generated`), `src/`, `templates/`; runs as non-root; no volume, nothing is written to disk |
 
 - **Entrypoint:** `python src/server.py` (working dir `/app`; `src/` is on `sys.path`, so `from generated import …` resolves).
 - **User:** numeric `USER 10001:10001` (`appuser`/`appgroup`, created with these fixed ids; `id` in the container prints `uid=10001(appuser) gid=10001(appgroup)`). Build args `SERVICE_VERSION` (default `dev`) and `SERVICE_COMMIT` (default `unknown`) set the OCI labels `version`/`revision` (plus `source`, `licenses=Apache-2.0`) and the ENV of the same names.
@@ -115,12 +116,12 @@ Multi-stage [`Dockerfile`](Dockerfile):
 - **Kafka client:** `kafka-python` 3.0.11 (pure Python, no dependencies). `confluent-kafka` was rejected because PyPI has no `musllinux` wheel for it (checked with `pip download --only-binary=:all: --platform musllinux_1_2_x86_64`; only `manylinux`), so it would need a source build against `librdkafka` on `python:3.12-alpine`. `kafka-python` 3.0.12 is newer but was released 2026-10-26, less than 7 days before the pin.
 - **Reproducibility:** the image installs from the fully pinned `requirements.txt` (compiled from `requirements.in` with `uv`), so transitive versions no longer float between builds. The lock was not regenerated in this change, so its transitive pins are older than what the unpinned build used to pull (e.g. `wrapt 1.17.3` instead of `2.5.1`).
 - **Build context:** [`.dockerignore`](.dockerignore) keeps `.git`, tests, docs, caches and locally compiled stubs out of the context.
-- **Volume:** the image declares `VOLUME /data`; a NEW named volume inherits the `10001:10001` ownership (verified: the mailbox was created and written as uid 10001 on a read-only root filesystem). A volume created by an earlier image (owned by `100:101`) must be chowned or recreated; a bind mount or a Kubernetes volume must be writable for uid 10001 / gid 10001.
+- **Postgres client:** `psycopg` 3 with the `psycopg-binary` wheel (musllinux; it bundles libpq) and `psycopg-pool`. A CA file named in `DATABASE_URL` (`sslrootcert`) has to be mounted.
 - The generated stubs are **not** in git; they only exist after the Docker build (see local dev below).
 
 ## Kubernetes deployment notes
 
-**Workload:** with Kafka off, stateless (scale freely). **With Kafka on it holds state:** every replica has its own SQLite mailbox and the consumer group splits the 3 partitions between them, so with more than one replica a mail lives only in the pod that consumed its order, and `ListOrderEmails` / `GetOrderEmail` (balanced across pods) would answer inconsistently. Run **one replica** with a persistent or emptyDir `/data` until the mailbox moves to shared storage. The Helm chart (2 replicas, HPA, read-only root filesystem, no volume) is **not updated**; that is Deferred work.
+**Workload:** stateless; the mailbox is in Postgres, so any number of replicas can run (they share the consumer group, so the topic's partitions are split between them). Needs a database of its own (`DATABASE_URL`) when Kafka is on. The Helm chart does **not** set `DATABASE_URL` or mount a database CA yet.
 
 **Ports to declare**
 
@@ -154,7 +155,7 @@ securityContext:
   runAsGroup: 10001
   allowPrivilegeEscalation: false
   capabilities: { drop: ["ALL"] }
-  readOnlyRootFilesystem: true   # verified in-cluster before the mailbox existed; with Kafka on, /data must be a writable volume (not yet in the chart)
+  readOnlyRootFilesystem: true   # nothing is written to disk
 ```
 
 **Resources** — requests sized from measured idle usage in the test stack (see the chart's `values.yaml` for limits):
@@ -165,7 +166,7 @@ resources:
   limits:   { cpu: "500m", memory: 192Mi }
 ```
 
-**Config / secrets:** `KAFKA_BROKERS`, `KAFKA_CONSUMER_GROUP`, `KAFKA_TOPIC_PREFIX`, `MAILBOX_DB` (no secrets; Kafka is plaintext without auth). If this ever becomes a real mailer, SMTP credentials belong in a `Secret`. The mailbox holds recipient addresses and order contents in clear text on the volume.
+**Config / secrets:** `KAFKA_BROKERS`, `KAFKA_CONSUMER_GROUP`, `KAFKA_TOPIC_PREFIX`, `DATABASE_URL` (secret; `sslmode=verify-full` with the database CA mounted). The mailbox holds recipient addresses and order contents in clear text in the database.
 
 **Telemetry:** pushed, not scraped — OTLP/gRPC to Alloy (`global.monitoring.otlpEndpoint`), profiles to Alloy `:4040`. Metrics carry `job="email-service"` and `instance=<pod>`; no scrape annotations or `ServiceMonitor` are needed.
 
@@ -210,15 +211,19 @@ pytest                        # tests (pytest.ini sets pythonpath=src)
 # tests/test_lifecycle.py compiles the proto into a temp dir itself (needs grpcio-tools from requirements.txt), starts
 # the real server with every telemetry variable unset, checks the JSON log lines and that SIGTERM exits 0
 # the mailbox tests compile both protos into a temp dir too (the `stubs` fixture), so `pytest` needs no generated stubs
+# tests that need a real Postgres are skipped unless asked for; PG_INTEGRATION=1 starts and removes its own
+# postgres:17-alpine container (needs docker), or point TEST_DATABASE_URL at a server where the user may create databases:
+PG_INTEGRATION=1 pytest
 # integration tests against a real broker are skipped unless asked for; they start and remove their own
-# apache/kafka:4.3.2 container on 127.0.0.1:19093 (needs docker and the image):
-KAFKA_INTEGRATION=1 pytest tests/test_kafka_integration.py
+# apache/kafka:4.3.2 container on 127.0.0.1:19093 (needs docker and the image); they store into a real Postgres:
+KAFKA_INTEGRATION=1 PG_INTEGRATION=1 pytest tests/test_kafka_integration.py
 ruff check . && ruff format --check .      # lint (line length 120)
 
 docker build -t email-service .
 docker run --rm -p 8080:8080 email-service
-# with a mailbox volume and a broker (KAFKA_BROKERS empty = Kafka off)
-docker run --rm -p 8080:8080 -v email-mailbox:/data -e KAFKA_BROKERS=host.docker.internal:9092 email-service
+# with a database and a broker (KAFKA_BROKERS empty = Kafka off)
+docker run --rm -p 8080:8080 -e KAFKA_BROKERS=host.docker.internal:9092 \
+  -e DATABASE_URL='postgres://email:email@host.docker.internal:5432/email?sslmode=disable' email-service
 ```
 
 To regenerate pinned deps: `uv pip compile requirements.in -o requirements.txt` (the lockfile header shows `uv` was used).
@@ -270,7 +275,7 @@ Requirements: Python 3.12 (what the image runs) or 3.13 (`.python-version`), [uv
 │   ├── server.py        # gRPC server (10-thread pool), EmailService + MailboxService + Health on one port, JSON logs, SIGTERM
 │   ├── rendering.py     # Jinja2 rendering shared by the gRPC path and the consumer, event -> template view
 │   ├── consumer.py      # orders.placed consumer (kafka-python): parse/skip rules, retry, manual commit
-│   ├── mailbox_store.py # SQLite mailbox (stdlib sqlite3, WAL, one lock), idempotent by event_id
+│   ├── mailbox_store.py # Postgres mailbox (psycopg 3 pool, versioned migrations, bounded operations), idempotent by event_id
 │   ├── mailbox_service.py # MailboxService servicer
 │   ├── telemetry.py     # telemetry contract, resource attributes, OTel traces/metrics/logs, Pyroscope, bounded shutdown
 │   ├── logsetup.py      # JSON log formatter (shared field set, trace ids), LOG_LEVEL, JSON excepthooks
@@ -315,11 +320,13 @@ Not run:
 - Does not send email; the mailbox is the only place a "sent" mail exists.
 - The template has no logo or web font (no external resources: the mail is shown in a sandboxed iframe); the legacy gRPC path renders ids and a computed total because that request carries no names or total.
 - Neither path logs the recipient address (the gRPC path used to; it logs `order=<id>` now).
-- The mailbox is one SQLite file per replica: **run one replica** with Kafka on (see Kubernetes). No retention or pruning: it grows with every order.
-- The mailbox stores recipients and bodies in clear text; access control is the caller's job (`ListOrderEmails` trusts the order ids it is given).
-- Delivery is at-least-once: after a crash between the store and the commit the event is read again and ignored by the unique `event_id`. A mail's `created_at` is the time it was stored, not the event's `occurred_at`.
+- No retention or pruning: the mailbox grows with every order.
+- Forward-only migrations: a release older than the database schema refuses to start, so rolling back past a schema change needs the schema rolled back by hand.
+- While `DATABASE_URL` points at an unreachable database at start, the pod is not ready (health `NOT_SERVING`) and the direct `SendOrderConfirmation` path, which needs no database, is only reachable by clients that ignore health.
+- The mailbox stores recipients and bodies in clear text in the database; access control is the caller's job (`ListOrderEmails` trusts the order ids it is given).
+- Delivery from Kafka is at-least-once: after a crash between the store and the commit the event is read again and ignored by the unique `event_id`. A mail's `created_at` is the time it was stored, not the event's `occurred_at`.
 - A record whose fields have the wrong types, or that cannot be rendered, is skipped (logged at `error`), not retried.
 - No Kafka authentication/TLS.
 - `ListOrderEmails` rejects more than 50 distinct order ids (`INVALID_ARGUMENT`) instead of truncating.
-- Health is static `SERVING`: it does not look at Kafka (a broker outage must not remove the pod) and stays `SERVING` during the 2 s shutdown drain; the pod is taken out of the Service by Kubernetes on termination, not by the probe.
+- Health does not look at the database or Kafka once the mailbox is ready (an outage must not remove the pods), and it stays `SERVING` during the shutdown drain; the pod is taken out of the Service by Kubernetes on termination, not by the probe.
 - `requirements.txt` was compiled for Python 3.13 (`--python-version 3.13`) while the image runs 3.12; it installs and runs there (verified by the image build and the local test run on Python 3.12), but the lock was not recompiled for 3.12.

@@ -26,7 +26,18 @@ spec:
   system: shop
   providesApis: [email-service-api, email-mailbox-api]
   dependsOn:
+    - resource:default/email-db
     - resource:default/kafka
+---
+apiVersion: backstage.io/v1alpha1
+kind: Resource
+metadata:
+  name: email-db
+  description: Postgres database owned by email-service (the mailbox).
+spec:
+  type: database
+  owner: group:default/maintainers
+  system: shop
 ---
 apiVersion: backstage.io/v1alpha1
 kind: API

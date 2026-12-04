@@ -293,27 +293,76 @@ def test_malformed_or_empty_endpoint_means_off_not_a_crash(endpoint):
     assert proc.stdout.strip() == "False telemetry off, profiling off"
 
 
-def test_uncaught_startup_error_is_one_json_line(app_dir, tmp_path):
-    """Kafka on with a mailbox database that cannot be opened is fatal: exit 1 and a JSON line, no traceback."""
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"KAFKA_BROKERS": "127.0.0.1:1"},  # Kafka on without a database: nothing could be stored
+        {"DATABASE_URL": "not a connection string s3cretpassword"},
+        {"DATABASE_URL": "postgres://email:s3cretpassword@[broken/email"},
+    ],
+)
+def test_unusable_database_configuration_is_one_json_line_and_exit_1(app_dir, env):
     proc = subprocess.run(
         [sys.executable, "src/server.py"],
         cwd=app_dir,
-        env=_clean_env(
-            PORT=str(_free_port()),
-            PYTHONUNBUFFERED="1",
-            KAFKA_BROKERS="127.0.0.1:1",
-            MAILBOX_DB=str(tmp_path / "missing-dir" / "mailbox.db"),
-        ),
+        env=_clean_env(PORT=str(_free_port()), PYTHONUNBUFFERED="1", **env),
         capture_output=True,
         text=True,
         timeout=30,
     )
     assert proc.returncode == 1
     assert "Traceback" not in proc.stdout + proc.stderr
+    assert "s3cretpassword" not in proc.stdout + proc.stderr  # libpq would quote the string it cannot parse
     records = [json.loads(line) for line in proc.stdout.splitlines()]
     assert records[-1]["severity"] == "error"
-    assert records[-1]["message"] == "uncaught exception"
-    assert records[-1]["error"]
+    assert records[-1]["message"] == "invalid configuration"
+    assert "DATABASE_URL" in records[-1]["error"]
+
+
+def test_unreachable_database_keeps_the_server_up_not_serving_and_sigterm_exits_0(app_dir):
+    """The database is waited for, never crashed on: RPCs that need none work, health says NOT_SERVING."""
+    import grpc
+    from grpc_health.v1 import health_pb2, health_pb2_grpc
+
+    from tests.test_consumer import LogTail
+
+    port = _free_port()
+    proc = subprocess.Popen(
+        [sys.executable, "src/server.py"],
+        cwd=app_dir,
+        env=_clean_env(
+            PORT=str(port),
+            PYTHONUNBUFFERED="1",
+            KAFKA_BROKERS="127.0.0.1:1",
+            DATABASE_URL=f"postgres://email:s3cretpassword@127.0.0.1:{_free_port()}/email",  # nothing listens
+        ),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    tail = LogTail(proc.stdout)
+    try:
+        with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
+            grpc.channel_ready_future(channel).result(timeout=120)
+            assert tail.wait_for("not usable yet"), "".join(tail.lines)
+            health = health_pb2_grpc.HealthStub(channel).Check(health_pb2.HealthCheckRequest(), timeout=30)
+            assert health.status == health_pb2.HealthCheckResponse.NOT_SERVING
+        proc.send_signal(signal.SIGTERM)
+        started = time.monotonic()
+        proc.wait(timeout=30)
+        elapsed = time.monotonic() - started
+        stdout = "".join(tail.finish())
+        stderr = proc.stderr.read()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert proc.returncode == 0, stderr
+    assert elapsed < 10
+    assert "s3cretpassword" not in stdout + stderr
+    records = [json.loads(line) for line in stdout.splitlines()]
+    assert records[-1]["message"] == "EmailService stopped"
+    assert "kafka consumer started" not in stdout  # the consumer waits for the mailbox
 
 
 def test_exits_0_on_sigterm_with_otlp_and_pyroscope_pointed_at_a_collector_that_never_answers(app_dir):

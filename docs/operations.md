@@ -2,7 +2,7 @@
 
 ## Health
 
-`grpc.health.v1.Health/Check` on the gRPC port (`8080`) is a static `SERVING`. It deliberately does not look at Kafka, so a broker outage does not remove the pod, and it stays `SERVING` during the short shutdown drain. The image `HEALTHCHECK` (exec form, no shell) uses `grpc.channel_ready_future` against `localhost:$PORT`.
+`grpc.health.v1.Health/Check` on the gRPC port (`8080`) answers `NOT_SERVING` until the mailbox database is connected and migrated (at once without `DATABASE_URL`), then `SERVING` for good. After that it deliberately looks at neither the database nor Kafka, so an outage does not remove the pods, and it stays `SERVING` during the short shutdown drain. The image `HEALTHCHECK` (exec form, no shell) uses `grpc.channel_ready_future` against `localhost:$PORT`.
 
 ```bash
 grpcurl -plaintext localhost:8080 grpc.health.v1.Health/Check
@@ -15,14 +15,25 @@ grpcurl -plaintext localhost:8080 list
 
 ## Scaling and replicas
 
-With Kafka off the service is stateless. **With Kafka on it holds state**: each replica has its own SQLite file, and the consumer group splits the topic's partitions between the replicas, so with more than one replica a mail lives only in the pod that consumed its order and the mailbox RPCs answer inconsistently. Run **one replica** with a persistent volume at `/data` ([ADR 1](adr/0001-sqlite-mailbox.md)). The mailbox has no retention or pruning and grows with every order. Whether the Helm chart has that volume was not checked for this page; the README says it had none.
+The service keeps no state of its own: the mailbox is in Postgres ([ADR 3](adr/0003-postgres-mailbox.md)). Replicas share the consumer group, so the topic's partitions are split between them, and every replica reads the whole mailbox. Each replica holds at most 5 database connections (1 when idle). Replicas that start together run the migrations one after the other under a Postgres advisory lock. The mailbox has no retention or pruning and grows with every order.
+
+## Database time limits
+
+| What | Bound |
+|---|---|
+| Connecting | `connect_timeout` 5 s, unless `DATABASE_URL` says otherwise |
+| A mailbox read (RPC) | 0.9 s for waiting for a connection and running the query, less when the RPC has less time left |
+| Storing a mail (consumer) | 5 s, then retried |
+| Migrations at start | 30 s per attempt, including the wait for another replica; retried |
+| Enforcement | `statement_timeout` on the server; if the server or network goes silent, the client shuts the socket down 0.25 s after the bound |
 
 ## Failure behaviour
 
 | Failure | Behaviour |
 |---|---|
 | Kafka down, unreachable or topic missing | the client reconnects on its own; gRPC and health are unaffected; the topic is picked up at the next metadata refresh (30 s) |
-| `MAILBOX_DB` unusable at start | Kafka on: the process exits (the consumer could not store anything). Kafka off: warning, empty in-memory mailbox |
+| Database unreachable at start | waited for with backoff 1 s to 10 s, `error` log per attempt, health `NOT_SERVING`, the consumer is not started; unusable `DATABASE_URL`, missing URL with Kafka on, or a schema newer than the release: exit 1 |
+| Database restart or failover | connections that no longer answer are replaced on the next use; operations fail (and are retried or answered `UNAVAILABLE`) until the database is back |
 | Database error while storing | retried in place with backoff 1 s to 30 s, never skipped, nothing committed until stored |
 | Commit fails | retried with backoff; after a rebalance the record is redelivered and ignored as a duplicate |
 | Malformed event, wrong `schema_version`, other `event_type`, missing fields | warning log with topic, partition, offset and the reason (never the payload), record skipped and committed |
@@ -36,11 +47,10 @@ With Kafka off the service is stateless. **With Kafka on it holds state**: each 
 
 | Symptom | Check |
 |---|---|
-| No mails in the frontend's `/emails` | is `KAFKA_BROKERS` set? With Kafka off nothing is stored. Then the consumer logs and the order id of the event |
+| No mails in the frontend's `/emails` | is `KAFKA_BROKERS` set? With Kafka off nothing is stored. Is the pod ready (mailbox log line "mailbox ready")? Then the consumer logs and the order id of the event |
 | Mails missing for some orders | checkout logs `EVENT NOT PUBLISHED order=<id>` when the publish failed; nothing re-publishes it |
-| Different mails on each refresh | more than one replica; scale to one |
 | Same event twice | by design one mail: the unique `event_id` ignores the duplicate (`duplicate event` info log) |
-| Mailbox file grows | there is no retention; remove the volume or the rows by hand |
-| Process exits at start | with Kafka on: the mailbox file cannot be opened, or its schema version is newer than this release supports (the log line names the path). With Kafka off the service logs a warning and uses an empty in-memory mailbox instead |
+| Mailbox table grows | there is no retention; delete rows of `emails` by hand |
+| Process exits at start | the log line says why: `DATABASE_URL` missing or unusable, or the database schema is newer than this release supports |
 
 There is no dashboard or alert rule for this service in the repository yet (the dashboards are an open task).

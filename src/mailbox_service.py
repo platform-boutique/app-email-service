@@ -1,11 +1,15 @@
 """hipstershop.mailbox.MailboxService: read access to the mailbox (see proto/mailbox.proto)."""
 
+import logging
+
 import grpc
 from google.protobuf.timestamp_pb2 import Timestamp
 
 from generated import mailbox_pb2, mailbox_pb2_grpc
-from mailbox_store import MailboxStore
+from mailbox_store import MailboxError, MailboxStore
 from telemetry import start_rpc_metrics
+
+logger = logging.getLogger("email-service")
 
 MAX_ORDER_IDS = 50
 SERVICE_NAME = "hipstershop.mailbox.MailboxService"
@@ -25,6 +29,16 @@ def _to_proto(mail, with_bodies: bool):
     )
 
 
+def _log_failure(method: str, err: Exception) -> None:
+    detail = str(err) if isinstance(err, MailboxError) else type(err).__name__
+    logger.error(f"{method}: the mailbox is unavailable", extra={"error": detail})
+
+
+def _time_left(context) -> float | None:
+    """Seconds the caller still waits (None without a deadline): the mailbox read must not outlive the RPC."""
+    return context.time_remaining()
+
+
 class MailboxServicer(mailbox_pb2_grpc.MailboxServiceServicer):
     def __init__(self, store: MailboxStore):
         self._store = store
@@ -38,8 +52,9 @@ class MailboxServicer(mailbox_pb2_grpc.MailboxServiceServicer):
             end("3")
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"at most {MAX_ORDER_IDS} order ids per request")
         try:
-            mails = self._store.list_for_orders(ids)
-        except Exception as err:  # sqlite3.Error and anything unexpected: the caller sees UNAVAILABLE/INTERNAL
+            mails = self._store.list_for_orders(ids, timeout=_time_left(context))
+        except Exception as err:  # MailboxError and anything unexpected: the caller sees UNAVAILABLE
+            _log_failure("ListOrderEmails", err)
             end("14")
             context.abort(grpc.StatusCode.UNAVAILABLE, f"mailbox unavailable: {type(err).__name__}")
         end("0")
@@ -49,9 +64,12 @@ class MailboxServicer(mailbox_pb2_grpc.MailboxServiceServicer):
         end = start_rpc_metrics("GetOrderEmail", SERVICE_NAME)
         try:
             mail = (
-                self._store.get(request.email_id, request.order_id) if request.email_id and request.order_id else None
+                self._store.get(request.email_id, request.order_id, timeout=_time_left(context))
+                if request.email_id and request.order_id
+                else None
             )
         except Exception as err:
+            _log_failure("GetOrderEmail", err)
             end("14")
             context.abort(grpc.StatusCode.UNAVAILABLE, f"mailbox unavailable: {type(err).__name__}")
         if mail is None:  # unknown id, empty ids and "belongs to another order" all give the same answer
