@@ -42,7 +42,7 @@ The service keeps no state of its own: the mailbox is in Postgres ([ADR 3](adr/0
 | `ListOrderEmails` with more than 50 distinct ids | `INVALID_ARGUMENT` |
 | Unknown mail, or a mail of another order | `NOT_FOUND` (`email not found`) |
 | Database error in a mailbox RPC | `UNAVAILABLE` |
-| Collector unreachable | the exporters log retry errors to stderr and the service keeps serving |
+| Collector unreachable | the exporters' retry errors are JSON lines on stdout (an identical one once a minute) and the service keeps serving |
 
 ## Runbook
 

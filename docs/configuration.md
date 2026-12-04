@@ -4,6 +4,7 @@
 |---|---|---|
 | `PORT` | `8080` | gRPC listen port |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset (telemetry off) | OTLP/**gRPC** endpoint for **traces, metrics and logs**: an absolute `http(s)://host:port` URL, e.g. `http://alloy.monitoring.svc.cluster.local:4317`. Telemetry is on only when this is a valid URL; empty or malformed means off (never a crash). The old `COLLECTOR_SERVICE_ADDR` and `ENABLE_TRACING` are no longer read |
+| `OTEL_LOGS_EXPORTER` | unset (logs are pushed too) | `none` (any case) stops the OTLP **log** push only; the logs stay on stdout, traces, metrics and profiles are unchanged. Set it in the cluster, where logs are collected from stdout. Other values change nothing |
 | `OTEL_SDK_DISABLED` | — | `true` (trimmed, any case) forces everything off: telemetry and profiling, even with an endpoint set |
 | `OTEL_METRIC_EXPORT_INTERVAL` | `15000` | Milliseconds between metric pushes |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `grpc` (fixed) | Not read: the exporters are the OTLP/gRPC ones, built in code (`http/protobuf` is not supported). Listed because the standard names it |
@@ -33,6 +34,6 @@ Notes:
 
 - The only secrets are the password inside `DATABASE_URL` and, with SASL, the Kafka password. No mail-server settings and no AWS keys are configured.
 - Telemetry is **pushed**, not scraped: traces, metrics and logs share one OTLP/gRPC endpoint (Alloy); profiles go to Pyroscope (via Alloy). `service.instance.id` is the pod hostname, so replicas stay distinct in Mimir.
-- The former Prometheus endpoint (`METRICS_PORT`) no longer exists. Logs go to stdout as JSON lines and, with telemetry on, are additionally exported over OTLP with trace ids.
+- The former Prometheus endpoint (`METRICS_PORT`) no longer exists. Logs go to stdout as JSON lines and, with telemetry on and without `OTEL_LOGS_EXPORTER=none`, are additionally exported over OTLP with trace ids.
 - With everything unset the service starts with telemetry and profiling off: the OTel SDK and exporters are not even imported, the RPC metric instruments are API no-ops, and the startup line is `{"message":"starting", ... "telemetry":"telemetry off, profiling off"}` (tests run the real server and check it; not re-checked in the image).
-- With an endpoint set but no reachable collector, the exporters log retry errors to stderr and the service keeps serving. Resource attributes on every signal: `service.name`, `service.version`, `service.namespace=everly`, `deployment.environment`, `service.instance.id` (hostname).
+- With an endpoint set but no reachable collector, the exporters' retry errors are JSON lines on stdout (repeats rate limited) and the service keeps serving. Resource attributes on every signal: `service.name`, `service.version`, `service.namespace=everly`, `deployment.environment`, `service.instance.id` (hostname).

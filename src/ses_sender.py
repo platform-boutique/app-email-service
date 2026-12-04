@@ -26,7 +26,7 @@ from dataclasses import dataclass
 
 from consumer import Backoff
 from mailbox_store import ConfigError, MailboxError, PendingSend
-from redaction import redact_addresses
+from redaction import redact
 
 logger = logging.getLogger("email-service")
 
@@ -121,7 +121,7 @@ def describe_error(err: BaseException) -> str:
         text = f"{detail.get('Code', 'ClientError')} (HTTP {status}): {detail.get('Message', '')}"
     else:
         text = f"{type(err).__name__}: {err}"
-    return redact_addresses(" ".join(text.split()))[:300]
+    return redact(" ".join(text.split()))[:300]
 
 
 def classify(err: BaseException) -> str:

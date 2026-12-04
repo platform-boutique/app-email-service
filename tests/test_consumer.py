@@ -405,7 +405,7 @@ def test_kafka_down_keeps_health_serving_and_sigterm_exits_0_quickly(app_dir, pg
 
 
 def test_repeat_filter_lets_an_identical_message_through_once_per_window():
-    from consumer import RepeatFilter
+    from logsetup import RepeatFilter
 
     now = [100.0]
     flt = RepeatFilter(window=60, clock=lambda: now[0])

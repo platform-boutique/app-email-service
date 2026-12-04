@@ -10,18 +10,20 @@ from concurrent import futures
 
 import logsetup
 
+# gRPC's C core writes its own plain text lines to stderr (e.g. when the port is taken); the same failures reach the
+# log as Python exceptions. Has to be set before grpc is imported.
+os.environ.setdefault("GRPC_VERBOSITY", "NONE")
+
 # ---------------------------------------------------------------------------
 # Logger
 # ---------------------------------------------------------------------------
 
-logger = logging.getLogger("email-service")
-handler = logsetup.make_handler(
-    os.environ.get("OTEL_SERVICE_NAME", "").strip() or "email-service",
-    os.environ.get("SERVICE_VERSION", "").strip() or "dev",
-)
-logger.addHandler(handler)
-logger.setLevel(logsetup.log_level(os.environ))
-logger.propagate = False
+_service = os.environ.get("OTEL_SERVICE_NAME", "").strip() or "email-service"
+_version = os.environ.get("SERVICE_VERSION", "").strip() or "dev"
+_level = logsetup.log_level(os.environ)
+logger = logsetup.make_service_logger(logsetup.make_handler(_service, _version), _level)
+library_handler = logsetup.make_handler(_service, _version)
+logsetup.route_library_logs(library_handler, _level)
 logsetup.install_excepthooks(logger)
 
 import grpc  # noqa: E402
@@ -35,26 +37,19 @@ import ses_sender  # noqa: E402
 # Imported after the logger exists: these modules log through it. Importing telemetry (directly or through
 # mailbox_service) patches grpc.server before create_server() runs.
 import telemetry  # noqa: E402
-from consumer import Backoff, KafkaNetworkNoise, OrdersPlacedConsumer, RepeatFilter, topic_name  # noqa: E402
+from consumer import Backoff, KafkaNetworkNoise, OrdersPlacedConsumer, topic_name  # noqa: E402
 from generated import email_pb2, email_pb2_grpc, mailbox_pb2, mailbox_pb2_grpc  # noqa: E402
 from mailbox_service import MailboxServicer  # noqa: E402
 from mailbox_store import ConfigError, MailboxError, MailboxStore, NoMailbox, SchemaError  # noqa: E402
 from rendering import render_html  # noqa: E402
 from telemetry import start_rpc_metrics  # noqa: E402
 
-# The Kafka client's own messages (connection problems, rebalances) go through the same JSON format; it never logs
-# record payloads. Without this they would end up on stderr in a different format. Repeats are rate limited (a
-# missing topic or broker makes the client repeat the same lines several times a second). Of the network layer's
-# reconnect noise (kafka.net, one ERROR/WARNING group per attempt) only TLS and authentication failures are kept:
-# without them a wrong password or CA would look like an unreachable broker.
-kafka_handler = logging.StreamHandler(sys.stdout)
-kafka_handler.setFormatter(handler.formatter)
-kafka_handler.addFilter(KafkaNetworkNoise())
-kafka_handler.addFilter(RepeatFilter())
-kafka_logger = logging.getLogger("kafka")
-kafka_logger.addHandler(kafka_handler)
-kafka_logger.setLevel(logging.WARNING)
-kafka_logger.propagate = False
+# The Kafka client's lines go the way of all library lines (the root handler above); it never logs record payloads.
+# Of the network layer's reconnect noise (kafka.net, one ERROR/WARNING group per attempt, with a changing backoff in
+# the text) only TLS and authentication failures are kept: without them a wrong password or CA would look like an
+# unreachable broker.
+library_handler.filters.insert(0, KafkaNetworkNoise())
+logging.getLogger("kafka").setLevel(logging.WARNING)
 
 # ---------------------------------------------------------------------------
 # gRPC service implementation
@@ -85,7 +80,7 @@ class EmailServiceServicer(email_pb2_grpc.EmailServiceServicer):
             return email_pb2.Empty()
 
         except Exception as err:
-            logger.error("SendOrderConfirmation failed", extra={"error": str(err)})
+            logger.error("SendOrderConfirmation failed", extra={"error": str(err)}, exc_info=True)
             context.set_code(grpc.StatusCode.INTERNAL)
             context.set_details("Failed to send order confirmation.")
             end_metrics("13")  # INTERNAL
