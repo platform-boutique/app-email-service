@@ -9,7 +9,7 @@
 - The mailbox stores recipients and bodies in clear text in the database; access control is the caller's job (`ListOrderEmails` trusts the order ids it is given).
 - Delivery from Kafka is at-least-once: after a crash between the store and the commit the event is read again and ignored by the unique `event_id`. A mail's `created_at` is the time it was stored, not the event's `occurred_at`.
 - A record whose fields have the wrong types, or that cannot be rendered, is skipped (logged at `error`), not retried.
-- No Kafka authentication/TLS.
+- Kafka: TLS and SASL/SCRAM only; no client certificates (mutual TLS) and no IAM authentication.
 - `ListOrderEmails` rejects more than 50 distinct order ids (`INVALID_ARGUMENT`) instead of truncating.
 - Health does not look at the database or Kafka once the mailbox is ready (an outage must not remove the pods), and it stays `SERVING` during the shutdown drain; the pod is taken out of the Service by Kubernetes on termination, not by the probe.
 - `requirements.txt` was compiled for Python 3.13 (`--python-version 3.13`) while the image runs 3.12; it installs and runs there (verified by the image build and the local test run on Python 3.12), but the lock was not recompiled for 3.12.

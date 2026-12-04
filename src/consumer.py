@@ -74,6 +74,18 @@ class RepeatFilter(logging.Filter):
         return True
 
 
+class KafkaNetworkNoise(logging.Filter):
+    """Drop the network layer's reconnect chatter (kafka.net.*) except what names a TLS or authentication failure."""
+
+    _KEEP = re.compile(r"authenticat|sasl|ssl|certificate", re.IGNORECASE)
+    _CHATTER = re.compile(r"KafkaSSLTransport|SSLTransport")  # class names inside every message of a TLS connection
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not record.name.startswith("kafka.net"):
+            return True
+        return record.levelno >= logging.WARNING and bool(self._KEEP.search(self._CHATTER.sub("", record.getMessage())))
+
+
 class TransientError(Exception):
     """Handling failed for a reason that may pass (database busy/unavailable). The message is retried, never skipped."""
 
@@ -169,6 +181,7 @@ class OrdersPlacedConsumer:
         backoff_initial: float = 1.0,
         backoff_max: float = 30.0,
         poll_timeout_ms: int = 500,
+        security: dict | None = None,
     ):
         self.brokers, self.group_id, self.store, self.stop_event, self.topic = (
             brokers,
@@ -178,6 +191,7 @@ class OrdersPlacedConsumer:
             topic,
         )
         self._factory = consumer_factory or self._kafka_consumer
+        self._security = dict(security or {})  # TLS and SASL options (kafka_settings.client_options)
         self._backoff_initial, self._backoff_max = backoff_initial, backoff_max
         self._poll_timeout_ms = poll_timeout_ms
         self._thread: threading.Thread | None = None
@@ -256,6 +270,7 @@ class OrdersPlacedConsumer:
             metadata_max_age_ms=30000,  # notice a topic that appears later within 30 s
             request_timeout_ms=15000,
             bootstrap_timeout_ms=2000,  # the constructor blocks this long when no broker answers; then _connect retries
+            **self._security,
         )
 
     def _wait(self, seconds: float) -> bool:

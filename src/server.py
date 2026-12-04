@@ -29,10 +29,12 @@ from grpc_health.v1 import health_pb2, health_pb2_grpc  # noqa: E402
 from grpc_reflection.v1alpha import reflection  # noqa: E402
 from jinja2 import TemplateError  # noqa: E402
 
+import kafka_settings  # noqa: E402
+
 # Imported after the logger exists: these modules log through it. Importing telemetry (directly or through
 # mailbox_service) patches grpc.server before create_server() runs.
 import telemetry  # noqa: E402
-from consumer import Backoff, OrdersPlacedConsumer, RepeatFilter, topic_name  # noqa: E402
+from consumer import Backoff, KafkaNetworkNoise, OrdersPlacedConsumer, RepeatFilter, topic_name  # noqa: E402
 from generated import email_pb2, email_pb2_grpc, mailbox_pb2, mailbox_pb2_grpc  # noqa: E402
 from mailbox_service import MailboxServicer  # noqa: E402
 from mailbox_store import ConfigError, MailboxError, MailboxStore, NoMailbox, SchemaError  # noqa: E402
@@ -41,16 +43,17 @@ from telemetry import start_rpc_metrics  # noqa: E402
 
 # The Kafka client's own messages (connection problems, rebalances) go through the same JSON format; it never logs
 # record payloads. Without this they would end up on stderr in a different format. Repeats are rate limited (a
-# missing topic or broker makes the client repeat the same lines several times a second). The network layer's
-# reconnect noise (kafka.net, one ERROR/WARNING group per attempt, with a changing backoff in the text) is off.
+# missing topic or broker makes the client repeat the same lines several times a second). Of the network layer's
+# reconnect noise (kafka.net, one ERROR/WARNING group per attempt) only TLS and authentication failures are kept:
+# without them a wrong password or CA would look like an unreachable broker.
 kafka_handler = logging.StreamHandler(sys.stdout)
 kafka_handler.setFormatter(handler.formatter)
+kafka_handler.addFilter(KafkaNetworkNoise())
 kafka_handler.addFilter(RepeatFilter())
 kafka_logger = logging.getLogger("kafka")
 kafka_logger.addHandler(kafka_handler)
 kafka_logger.setLevel(logging.WARNING)
 kafka_logger.propagate = False
-logging.getLogger("kafka.net").setLevel(logging.CRITICAL)
 
 # ---------------------------------------------------------------------------
 # gRPC service implementation
@@ -243,6 +246,7 @@ def main() -> int:
     try:
         if brokers:
             topic = topic_name(os.environ.get("KAFKA_TOPIC_PREFIX"))
+            security = kafka_settings.client_options(os.environ)
         store = open_store(os.environ.get("DATABASE_URL", ""), kafka_on=bool(brokers))
     except ValueError as err:
         logger.error("invalid configuration", extra={"error": str(err)})
@@ -267,9 +271,12 @@ def main() -> int:
     consumer = None
     if brokers:
         group = os.environ.get("KAFKA_CONSUMER_GROUP") or "email-service"
-        consumer = OrdersPlacedConsumer(brokers, group, store, stop_event, topic=topic)
+        consumer = OrdersPlacedConsumer(brokers, group, store, stop_event, topic=topic, security=security)
         consumer.register_metrics(telemetry.meter)
-        logger.info(f"consuming {topic} from {','.join(brokers)} as group {group}")
+        if ignored := kafka_settings.ignored_variables(os.environ):
+            logger.warning(f"set but not used with this KAFKA_SECURITY_PROTOCOL: {', '.join(ignored)}")
+        protocol = kafka_settings.security_protocol(os.environ)
+        logger.info(f"consuming {topic} from {','.join(brokers)} as group {group} ({protocol})")
     else:
         logger.info("KAFKA_BROKERS is empty: the orders.placed consumer is off")
     workers = MailboxWorkers(store, [consumer], stop_event)

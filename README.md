@@ -68,6 +68,8 @@ Active only when `KAFKA_BROKERS` is non-empty. Event format: a JSON object with 
 
 Neither the consumer nor the gRPC path logs the recipient or the address (the gRPC path logs `order=<id>`). The Kafka client's own log lines go through the same JSON format, identical lines are rate limited to one per minute. Counts are also metrics, pushed over OTLP like the RPC metrics (this service has no `/metrics`): `email_events_processed_total{outcome}` (`stored`, `duplicate`, `skipped`; all three start at 0) and `kafka_consumer_lag`, see Observability. Records that fail and are retried are not counted (they are `error` log lines).
 
+**Connection and rights.** TLS and SASL/SCRAM come from `KAFKA_SECURITY_PROTOCOL` and its companions (see Configuration). On the brokers the service's user needs `Read` and `Describe` on the topic and `Read` on its consumer group, and nothing else: it never creates topics, so it needs no `Create` right. A refused password or an untrusted broker certificate shows up as the Kafka client's own `error` lines (rate limited); the consumer keeps retrying and health stays `SERVING`.
+
 ## Configuration
 
 | Variable | Default | Description |
@@ -89,6 +91,10 @@ Neither the consumer nor the gRPC path logs the recipient or the address (the gR
 | `KAFKA_BROKERS` | empty (Kafka off) | Comma separated bootstrap servers, e.g. `kafka:9092`. Empty or unset = the `orders.placed` consumer is off and the service behaves as before |
 | `KAFKA_CONSUMER_GROUP` | `email-service` | Consumer group of the consumer |
 | `KAFKA_TOPIC_PREFIX` | empty | Put in front of the topic name, `dev.` gives `dev.orders.placed`, so several environments can share one cluster; blanks around it are ignored. Letters, digits, `.`, `_`, `-` only; anything else (checked when `KAFKA_BROKERS` is set) stops the start with an error (exit 1, one JSON log line). Unset or empty: the topic is `orders.placed`, as before. Must be the same value in checkout-service and order-service, which build the topic name the same way |
+| `KAFKA_SECURITY_PROTOCOL` | empty (`PLAINTEXT`) | `PLAINTEXT`, `SSL`, `SASL_PLAINTEXT` or `SASL_SSL`. Unset or empty: plaintext without authentication, as before. In the cluster `SASL_SSL`. The broker certificate and host name are always verified. The `KAFKA_SASL_*` / `KAFKA_SSL_CA_FILE` variables are read only when `KAFKA_BROKERS` is set; an incomplete or unknown combination stops the start (exit 1, one JSON log line), a variable the protocol does not use gives one warning |
+| `KAFKA_SASL_MECHANISM` | — | `SCRAM-SHA-512` or `SCRAM-SHA-256`; required with `SASL_*` |
+| `KAFKA_SASL_USERNAME` / `KAFKA_SASL_PASSWORD` | — | Required with `SASL_*`. The password is a secret: taken as it is, never logged, read at start (a rotated one needs a restart) |
+| `KAFKA_SSL_CA_FILE` | empty (system trust store) | PEM file with the CA that signed the brokers' certificates (`SSL` / `SASL_SSL`) |
 | `DATABASE_URL` | empty | Postgres connection string of the mailbox, e.g. `postgres://email:<password>@host:5432/email?sslmode=verify-full&sslrootcert=/path/ca.pem` (TLS and every other connection option come from the URL; percent-encode special characters of the password). **Required with `KAFKA_BROKERS` set** (else exit 1); with Kafka off and no URL there is no mailbox and the mailbox RPCs answer empty. The schema is versioned: forward-only migrations run at start (`schema_migrations` table, safe with several replicas starting at once); a database newer than the release stops the process. An unusable URL is exit 1; a database that is not there is waited for (health `NOT_SERVING` until the mailbox is ready). `connect_timeout` defaults to 5 s unless the URL sets it |
 
 Notes:
@@ -166,7 +172,7 @@ resources:
   limits:   { cpu: "500m", memory: 192Mi }
 ```
 
-**Config / secrets:** `KAFKA_BROKERS`, `KAFKA_CONSUMER_GROUP`, `KAFKA_TOPIC_PREFIX`, `DATABASE_URL` (secret; `sslmode=verify-full` with the database CA mounted). The mailbox holds recipient addresses and order contents in clear text in the database.
+**Config / secrets:** `KAFKA_BROKERS`, `KAFKA_CONSUMER_GROUP`, `KAFKA_TOPIC_PREFIX`, `KAFKA_SECURITY_PROTOCOL` (`SASL_SSL`), `KAFKA_SASL_MECHANISM`, `KAFKA_SASL_USERNAME`, `KAFKA_SASL_PASSWORD` (secret), `KAFKA_SSL_CA_FILE` (the broker CA mounted), `DATABASE_URL` (secret; `sslmode=verify-full` with the database CA mounted). The mailbox holds recipient addresses and order contents in clear text in the database.
 
 **Telemetry:** pushed, not scraped — OTLP/gRPC to Alloy (`global.monitoring.otlpEndpoint`), profiles to Alloy `:4040`. Metrics carry `job="email-service"` and `instance=<pod>`; no scrape annotations or `ServiceMonitor` are needed.
 
@@ -326,7 +332,7 @@ Not run:
 - The mailbox stores recipients and bodies in clear text in the database; access control is the caller's job (`ListOrderEmails` trusts the order ids it is given).
 - Delivery from Kafka is at-least-once: after a crash between the store and the commit the event is read again and ignored by the unique `event_id`. A mail's `created_at` is the time it was stored, not the event's `occurred_at`.
 - A record whose fields have the wrong types, or that cannot be rendered, is skipped (logged at `error`), not retried.
-- No Kafka authentication/TLS.
+- Kafka: TLS and SASL/SCRAM only; no client certificates (mutual TLS) and no IAM authentication.
 - `ListOrderEmails` rejects more than 50 distinct order ids (`INVALID_ARGUMENT`) instead of truncating.
 - Health does not look at the database or Kafka once the mailbox is ready (an outage must not remove the pods), and it stays `SERVING` during the shutdown drain; the pod is taken out of the Service by Kubernetes on termination, not by the probe.
 - `requirements.txt` was compiled for Python 3.13 (`--python-version 3.13`) while the image runs 3.12; it installs and runs there (verified by the image build and the local test run on Python 3.12), but the lock was not recompiled for 3.12.
