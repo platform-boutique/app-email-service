@@ -125,7 +125,7 @@ Multi-stage [`Dockerfile`](Dockerfile):
 - **User:** numeric `USER 10001:10001` (`appuser`/`appgroup`, created with these fixed ids; `id` in the container prints `uid=10001(appuser) gid=10001(appgroup)`). Build args `SERVICE_VERSION` (default `dev`) and `SERVICE_COMMIT` (default `unknown`) set the OCI labels `version`/`revision` (plus `source`, `licenses=Apache-2.0`) and the ENV of the same names.
 - **EXPOSE:** `8080` only.
 - **Docker `HEALTHCHECK`:** exec form (no shell): Python `grpc.channel_ready_future` against `localhost:$PORT`, 8080 when `PORT` is unset or empty.
-- **Image size:** 188 MB uncompressed (`docker images`, local build on 2026-11-22; it was 177 MB before `kafka-python` was added; the earlier ~41 MB figure was not re-measured and is probably the compressed registry size).
+- **Image size:** 263 MB on disk, 69.5 MB content (`docker images`, local build on 2026-12-04; `main` before the Postgres and SES changes: 190 MB / 46.7 MB). About 31 MB of the difference on disk is `botocore`.
 - **Kafka client:** `kafka-python` 3.0.11 (pure Python, no dependencies). `confluent-kafka` was rejected because PyPI has no `musllinux` wheel for it (checked with `pip download --only-binary=:all: --platform musllinux_1_2_x86_64`; only `manylinux`), so it would need a source build against `librdkafka` on `python:3.12-alpine`. `kafka-python` 3.0.12 is newer but was released 2026-10-26, less than 7 days before the pin.
 - **Reproducibility:** the image installs from the fully pinned `requirements.txt` (compiled from `requirements.in` with `uv`), so transitive versions no longer float between builds. The lock was not regenerated in this change, so its transitive pins are older than what the unpinned build used to pull (e.g. `wrapt 1.17.3` instead of `2.5.1`).
 - **Build context:** [`.dockerignore`](.dockerignore) keeps `.git`, tests, docs, caches and locally compiled stubs out of the context.
@@ -178,6 +178,8 @@ resources:
   requests: { cpu: 100m, memory: 64Mi }
   limits:   { cpu: "500m", memory: 192Mi }
 ```
+
+Measured on 2026-12-04 (`docker stats`, three replicas after a few mails, SES sending on): about 64 MiB per replica with telemetry off, 73 MiB with telemetry and profiling on. Not measured under load.
 
 **Config / secrets:** `KAFKA_BROKERS`, `KAFKA_CONSUMER_GROUP`, `KAFKA_TOPIC_PREFIX`, `KAFKA_SECURITY_PROTOCOL` (`SASL_SSL`), `KAFKA_SASL_MECHANISM`, `KAFKA_SASL_USERNAME`, `KAFKA_SASL_PASSWORD` (secret), `KAFKA_SSL_CA_FILE` (the broker CA mounted), `DATABASE_URL` (secret; `sslmode=verify-full` with the database CA mounted). The mailbox holds recipient addresses and order contents in clear text in the database. For real sending (production only): `SES_SENDING_ENABLED`, `SES_ALLOWED_RECIPIENTS`, `SES_FROM_ADDRESS`, `AWS_REGION`, a service account with the IAM role (IRSA) and egress to the SES and STS endpoints.
 
@@ -266,20 +268,21 @@ grpcurl -plaintext -proto proto/mailbox.proto -d '{"email_id": "<id from the lis
 
 Requirements: Python 3.12 (what the image runs) or 3.13 (`.python-version`), [uv](https://github.com/astral-sh/uv) for the virtualenv, Docker for the image and the Kafka integration test, Python 3.12 for the docs check. The commands below are the ones the shared pipeline (`platform-demo-workflows`, `service-ci-python`) runs, so a failure can be reproduced without pushing. Setup: `uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requirements.txt -r requirements-dev.txt` (the venv for the table below was made outside the repository). `Running locally` above has the run commands.
 
-| Step | Command | Result on 2026-11-22 |
+| Step | Command | Result on 2026-12-04 |
 |---|---|---|
-| Format and lint | `ruff format --check . && ruff check .` (the shared pipeline installs ruff with the version it pins) | run (ruff 0.17.0, the pinned CI version, from a separate venv): all checks passed, 38 files already formatted |
-| Unit tests | `pytest` (`pytest.ini` sets `pythonpath=src`; the tests compile the protos into a temp dir, so no generated stubs are needed). `pytest --cov=src` prints coverage (pytest-cov is a dev dependency, report only) | run: 236 passed, 6 skipped (the Kafka integration tests), coverage 81% (`consumer.py` 92%, `mailbox_store.py` 98%, `server.py` 50%, `telemetry.py` 60%); `tests/test_lifecycle.py` 5 more times in a row: 43 passed each time |
-| Kafka integration tests | `KAFKA_INTEGRATION=1 pytest tests/test_kafka_integration.py` (starts and removes its own `apache/kafka:4.3.2` container on 127.0.0.1:19093) | run: 6 passed in 26 s (late broker, event to mail through the real servicer, duplicate, restart resumes at the committed offset, new group reads from the earliest offset, malformed and unsupported records skipped). The tests keep two fixed waits that assert "nothing happens" (8 s with no broker, 3 s after the resumed consumer); they can only pass too early, never fail on timing |
+| Format and lint | `ruff format --check . && ruff check .` (the shared pipeline installs ruff with the version it pins) | run (ruff 0.17.0, the pinned CI version, from a separate venv): all checks passed, 50 files already formatted |
+| Unit tests | `pytest` (`pytest.ini` sets `pythonpath=src`; the tests compile the protos into a temp dir, so no generated stubs are needed); `PG_INTEGRATION=1` adds the tests against a real Postgres. `pytest --cov=src` prints coverage (pytest-cov is a dev dependency, report only) | run on Python 3.12.3 with `KAFKA_INTEGRATION=1 PG_INTEGRATION=1`: 411 passed, none skipped, coverage 86% (`consumer.py` 95%, `mailbox_store.py` 97%, `ses_sender.py` 97%, `server.py` 51%, `telemetry.py` 62%). Python 3.13.18 (`python:3.13-slim` container), without Postgres as the CI test job has none: 338 passed, 73 skipped; with Postgres: 404 passed, 6 skipped (Kafka), 1 failed (`test_a_locked_table_ends_in_the_server_side_statement_timeout`). Timing tests can fail on this development host: its (WSL2) wall clock jumps by more than a minute every few seconds, and a 500 ms `statement_timeout` measured on the Postgres server stretched to 76 s across one such jump |
+| Kafka integration tests | `KAFKA_INTEGRATION=1 PG_INTEGRATION=1 pytest tests/test_kafka_integration.py` (starts and removes its own `apache/kafka:4.3.2` container on 127.0.0.1:19093 and a Postgres) | run as part of the 3.12 run above: 6 passed (late broker, event to mail through the real servicer, duplicate, restart resumes at the committed offset, new group reads from the earliest offset, malformed and unsupported records skipped). The tests keep two fixed waits that assert "nothing happens" (8 s with no broker, 3 s after the resumed consumer); they can only pass too early, never fail on timing |
 | Proto stubs | the `grpc_tools.protoc` command and the two `sed` lines in Running locally (what the Dockerfile does) | run by the image build (and by the test suite in a temp dir) |
 | Security scan | `bandit -r src/ -c pyproject.toml` | run (bandit 1.9.4 from a separate venv): exit 0, no issues |
 | Dependency audit | `pip-audit -r requirements.txt` | run (pip-audit 2.10.1): no known vulnerabilities found |
-| Image | `docker build --platform linux/amd64 -t platform-demo/email-service:local .` | run: built, 188 MB, user `10001:10001`, exec-form HEALTHCHECK healthy; `grpcurl list` shows `EmailService`, `MailboxService`, `Health` and reflection; `docker stop` with the OTLP and Pyroscope addresses pointed at an address that never answers: 2.0 s, exit 0 |
-| Image scan | `trivy image --severity CRITICAL,HIGH --exit-code 1 platform-demo/email-service:local` | run (Trivy 0.76.1): exit 0, no CRITICAL or HIGH findings |
+| Image | `docker build --platform linux/amd64 -t platform-demo/email-service:local .` | run (`--pull`, commit `0cff720`): built, 263 MB on disk (69.5 MB content), user `10001:10001`, exec-form HEALTHCHECK healthy in both stacks below |
+| Image scan | `trivy image --severity CRITICAL,HIGH --exit-code 1 platform-demo/email-service:local` | run (Trivy 0.76.1, `--scanners vuln,secret`): exit 0, no CRITICAL or HIGH findings |
 | Secret scan | `pre-commit run --all-files` (`.pre-commit-config.yaml`, gitleaks) or `gitleaks git --redact` | run with the gitleaks binary of the pre-commit cache (`gitleaks git --redact`, full history): no leaks found |
-| Workflow lint | `actionlint` | not run in this bundle (only the two `uses:` pins of the callers changed; run on 2026-11-21 for the earlier version: no findings) |
-| Docs | `mkdocs build --strict` (mkdocs 1.6.1 + mkdocs-techdocs-core 1.7.1, Python 3.12 venv) and the link check `python3 -I tools/check-md-links.py .` from `platform-demo-workflows` (relative links in `README.md` and `docs/`) | run, both passed (15 relative links, 0 broken) |
-| Whole shop | `local/up.sh`, `local/smoke.sh` (the local compose stack of the workspace, not part of this repository) | run with this image and Kafka on: `SMOKE PASSED` three times in a row (87 steps each), including "confirmation mail arrives in /emails", "mail opens in a sandboxed iframe" and "another visitor cannot open the mail"; the mail log lines show the consumer reading `orders.placed` partitions 0 to 2; no `error` line in the service log |
+| Workflow lint | `actionlint` | not run (the workflows are not changed) |
+| Docs | `mkdocs build --strict` (mkdocs 1.6.1 + mkdocs-techdocs-core 1.7.1, Python 3.12 venv) and the link check `python3 -I tools/check-md-links.py .` from `platform-demo-workflows` (relative links in `README.md` and `docs/`) | run, both passed (31 relative links, 0 broken) |
+| Whole shop | `local/smoke.sh` on `local/compose.yaml` (the local stack of the workspace, not part of this repository) | run with this image on empty volumes: `SMOKE PASSED`, 89 passed, 0 failed, including the mail in `/emails` and "mail stored once in email-db"; the service wrote only JSON on stdout, nothing on stderr, and stopped with exit 0 |
+| Secure data services | `local/secure/verify.sh`, then 3 replicas of this image on `compose.yaml` + `compose.secure.yaml`: Kafka with SASL/SCRAM over TLS, Postgres with `sslmode=verify-full`, SES pointed at a fake endpoint, telemetry and profiling on with an unreachable collector, `OTEL_LOGS_EXPORTER=none` | run: `SECURE VERIFY PASSED` (the user `email-service` can consume and can neither produce nor create topics). Three replicas started together on an empty database: all healthy, schema version 2. A real `orders.placed` event (published by `checkout-service` on the default stack, republished here as the `checkout-service` user with a generated `traceparent`): one stored mail, one SES request; published again, then the group offsets reset to the earliest and all replicas restarted: still one mail, no further SES request. A recipient outside the allowlist: mail stored, nothing queued. Database connections TLS 1.3. `SIGTERM` during a 4 s SES call: recorded as `sent`, all three exit 0. `local/check-logs.py` passed every rule on each replica (mail lines with `trace_id`), nothing on stderr, no recipient address in a log line. A wrong SASL password: the `warning` at attempt 3, the password not in the log; an untrusted broker CA: the client's `error` lines |
 
 ## Project structure
 
@@ -309,12 +312,13 @@ Requirements: Python 3.12 (what the image runs) or 3.13 (`.python-version`), [uv
 └── docs/                # TechDocs pages (mkdocs.yml in the root), docs/adr/ = decisions
 ```
 
-## Verification status (what was run, what was not; final bundle 2026-11-22)
+## Verification status (what was run, what was not; cluster readiness 2026-12-04)
 
-Run on this branch (2026-10-31, Python 3.12.3 venv with the pinned `requirements.txt`; the 3.13 venv was only used for the lifecycle tests, see below):
+The latest run is in the [Develop](#develop) table above. The rows below the first are earlier runs and describe the service as it was then (SQLite mailbox before 2026-12-04):
 
 | What | Result |
 |---|---|
+| Cluster readiness 2026-12-04 (Postgres mailbox, Kafka SASL/TLS, SES sending, log switch, shutdown window) | the Develop table above; the image was built from commit `0cff720`, later commits change documentation only |
 | `ruff check .` and `ruff format --check .` | clean |
 | Observability step 3 (2026-11-13, branch `feat/observability-step3`): `uv venv --python 3.12` (3.12.3) + `uv pip install -r requirements.txt -r requirements-dev.txt`, stubs generated into `src/generated`, `pytest` | 200 passed, 6 skipped (the Kafka integration tests, not run); new: env matrix, log golden line and trace ids (in-process gRPC server with an in-memory exporter), resource attributes, Kafka header round trip and malformed headers, consumer span plus log ids, JSON startup failure. `uvx ruff check .` and `ruff format --check .` clean. NOT run for this change: the image build, the compose stack, the integration tests with a real broker (so the header round trip with the real checkout producer is unverified), Tempo/Loki queries |
 | Rollout prep 2026-11-14, merged head (origin/main merged in): `uv venv --python 3.12` + pinned requirements, stubs generated, `pytest`, `ruff check .`, `ruff format --check .`, `docker build` (image runs as `10001:10001`, then removed) | 200 passed, 6 skipped (Kafka integration tests, not run); ruff clean; build ok. With Python 3.13 (what `.python-version` and the CI gate use) 197-199 passed, 1-3 lifecycle tests failed on the loaded host (subprocess start-up/shutdown timing, load average ~19) and passed when re-run alone |
@@ -323,14 +327,15 @@ Run on this branch (2026-10-31, Python 3.12.3 venv with the pinned `requirements
 | Final bundle 2026-11-22 | see the Develop table above: pytest, ruff, bandit, pip-audit, the Kafka integration tests, image + Trivy, gitleaks, docs build and the whole shop (smoke 3 times, Kafka on) were run; the image was rebuilt after the template rewrite |
 | `docker build -t email-service:local .` and a container smoke test (run before the template rewrite of 2026-10-31 evening; the image was not rebuilt after it) on a private docker network with a throwaway Kafka and a named volume | image 184 MB; service started before the broker was up, recovered, consumed an event (1 mail), a duplicate was ignored; `ListOrderEmails` / `GetOrderEmail` via `grpcurl -proto` returned the mail (with bodies only in `GetOrderEmail`), wrong `order_id` = `NOT_FOUND`, old `SendOrderConfirmation` still `{}`, health `SERVING` also with the broker stopped; the mailbox survived a container restart and the restart did not re-read old offsets; `docker stop` exit code 0 (about 0.6 s with Kafka up, consumer stopped within 20 ms of `SIGTERM` with Kafka down); the service restarted while the broker was gone, and a broker created afterwards was picked up (second event stored, about 40 s after the produce) |
 
-Not run:
+Not run (as of 2026-12-04):
 
-- Kubernetes / Helm / Argo / Kyverno (the chart has no `/data` volume and runs 2 replicas, see Kubernetes), AWS, the CI pipeline.
-- Telemetry on together with the consumer (OTLP/Pyroscope with Kafka on): only the telemetry-off container and the existing telemetry tests were exercised.
-- More than one replica / partition rebalancing between two live consumers, a `kill -9` of the process between store and commit (the idempotency is covered by the replay tests, the crash itself was not), a database failure in the container (covered with a fake client and a broken store in the unit tests only), and the real frontend and checkout against this service.
-- A topic that is created later than the consumer was only seen in the integration run (the consumer logs/waits), not measured for latency.
-- The Kafka client under load or with a large backlog.
-- The lifecycle and consumer tests no longer sleep for a guessed time: they wait on events (a commit, a log line, the black hole accepting a connection), the store takes an injected clock, and the remaining deadlines are the contract's 10 s with a margin (see the test run below). The Kafka integration tests (`tests/test_kafka_integration.py`, need a broker, not run) still contain real sleeps.
+- AWS: no call to real SES or STS, no IAM policy or IRSA role; SES was a fake client in the tests and a fake HTTP endpoint in the stack.
+- Kubernetes / Helm / Argo / Kyverno (the chart does not have the new settings yet, see Kubernetes) and the CI pipeline. The shared CI test job has no Postgres, so the tests that need one are skipped there.
+- A real OTLP collector or Pyroscope receiving data from this build (the collector in the secure run was unreachable on purpose), and so no Tempo, Loki or Mimir queries.
+- A database outage or failover against the running containers (covered by tests against a real Postgres: unreachable, frozen connection, locked table).
+- A `kill -9` between store and commit, or between the SES call and its record (the replay and failure paths are covered by tests).
+- Kafka or the database under load or with a large backlog.
+- `actionlint`, and manual `grpcurl` calls against this image (the smoke test reads the mailbox through the frontend).
 
 ## Known limitations
 
