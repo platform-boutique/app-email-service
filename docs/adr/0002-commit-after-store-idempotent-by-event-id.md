@@ -8,7 +8,7 @@ The consumer reads `orders.placed` events and stores one mail per order. A crash
 
 ## Decision
 
-Commit by hand, one record at a time, only after the mail is stored. Delivery is therefore at-least-once; the store does `INSERT OR IGNORE` on a UNIQUE `event_id` (a UUID v5 of the order id), so a repeated event stores nothing and its offset is committed. A record that is malformed or cannot be rendered is logged and skipped. A database failure is retried with backoff and never skipped.
+Commit by hand, one record at a time, only after the mail is stored. Delivery is therefore at-least-once; the store does `INSERT ... ON CONFLICT DO NOTHING` on a UNIQUE `event_id` (a UUID v5 of the order id), so a repeated event stores nothing and its offset is committed. A record that is malformed or cannot be rendered is logged and skipped. A database failure is retried with backoff and never skipped.
 
 ## Consequences
 

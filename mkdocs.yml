@@ -13,11 +13,14 @@ nav:
   - Kubernetes: kubernetes.md
   - Observability: observability.md
   - Operations: operations.md
+  - Real sending (SES): sending.md
   - Develop & test: development.md
   - Known limitations: limitations.md
   - Decisions:
-      - "1. SQLite mailbox": adr/0001-sqlite-mailbox.md
+      - "1. SQLite mailbox (superseded)": adr/0001-sqlite-mailbox.md
       - "2. Commit after store, idempotent by event_id": adr/0002-commit-after-store-idempotent-by-event-id.md
+      - "3. Postgres mailbox": adr/0003-postgres-mailbox.md
+      - "4. Sending through SES": adr/0004-ses-sending.md
 theme:
   name: material
   features:

@@ -45,11 +45,7 @@ ENV SERVICE_VERSION=${SERVICE_VERSION} \
 # the Trivy gate fails on fixed HIGH findings, so the runtime stage takes the current Alpine packages.
 RUN apk upgrade --no-cache \
     && apk add --no-cache libstdc++ \
-    && addgroup -S -g 10001 appgroup && adduser -S -u 10001 -G appgroup appuser \
-    && mkdir /data && chown 10001:10001 /data
-
-# The mailbox (SQLite, WAL; MAILBOX_DB defaults to /data/mailbox.db). Mount a volume here; a named volume inherits the ownership above.
-VOLUME /data
+    && addgroup -S -g 10001 appgroup && adduser -S -u 10001 -G appgroup appuser
 
 WORKDIR /app
 

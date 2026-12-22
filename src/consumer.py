@@ -2,9 +2,9 @@
 
 Rules: consumer group, earliest offset for a new group, offsets committed by hand and
 only after the mail is stored (at-least-once; the store is idempotent by event_id), a topic or broker that is not
-there yet is waited for, malformed JSON / unsupported schema are skipped with a warning (never the payload in the
-log), a transient failure (the database) is retried with backoff and never skipped, SIGTERM (stop_event) finishes the
-current message, commits, closes the consumer and returns.
+there yet is waited for (the consumer never creates topics), malformed JSON / unsupported schema are skipped with a
+warning (never the payload in the log), a transient failure (the database) is retried with backoff and never skipped,
+SIGTERM (stop_event) finishes the current message, commits, closes the consumer and returns.
 
 The Kafka client is kafka-python (pure Python: there is no musllinux wheel for confluent-kafka and the image is
 python:3.12-alpine). The consumer runs in its own thread; kafka-python's heartbeats run in a background thread of
@@ -14,15 +14,14 @@ its own, so a slow message does not cost the group membership.
 import json
 import logging
 import re
-import sqlite3
 import threading
-import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from jinja2 import TemplateError
 
 from kafka_trace import consumer_span
-from mailbox_store import MailboxStore
+from mailbox_store import InvalidMail, MailboxError, MailboxStore
 from rendering import EventError, order_view_from_event, render_html, render_text, subject_for
 
 logger = logging.getLogger("email-service")
@@ -45,6 +44,9 @@ def topic_name(prefix: str | None) -> str:
     return prefix + TOPIC
 
 
+COMMIT_TIMEOUT_MS = 5000  # one attempt at an offset commit; then it is retried (not the client's 15 s per attempt)
+CLOSE_TIMEOUT_MS = 2000  # leaving the group at shutdown
+
 EVENT_TYPE = "order.placed"
 SUPPORTED_SCHEMA_VERSION = 1
 
@@ -52,27 +54,20 @@ SUPPORTED_SCHEMA_VERSION = 1
 STORED = "stored"
 DUPLICATE = "duplicate"
 SKIPPED = "skipped"
+# with TLS or SASL the third failed connection attempt is a warning that names the settings to check
+SECURED_HINT_ATTEMPT = 3
 
 
-class RepeatFilter(logging.Filter):
-    """Let an identical message through at most once per `window` seconds.
+class KafkaNetworkNoise(logging.Filter):
+    """Drop the network layer's reconnect chatter (kafka.net.*) except what names a TLS or authentication failure."""
 
-    The Kafka client repeats "Topic x not found in cluster metadata" and "Marking the coordinator dead" several
-    times a second for as long as the topic or the broker is missing (normal until the first order is placed)."""
-
-    def __init__(self, window: float = 60.0, clock=time.monotonic):
-        super().__init__()
-        self.window, self._clock, self._seen = window, clock, {}
+    _KEEP = re.compile(r"authenticat|sasl|ssl|certificate", re.IGNORECASE)
+    _CHATTER = re.compile(r"KafkaSSLTransport|SSLTransport")  # class names inside every message of a TLS connection
 
     def filter(self, record: logging.LogRecord) -> bool:
-        key, now = (record.name, record.getMessage()), self._clock()
-        last = self._seen.get(key)
-        if last is not None and now - last < self.window:
-            return False
-        if len(self._seen) > 1000:
-            self._seen = {k: t for k, t in self._seen.items() if now - t < self.window}
-        self._seen[key] = now
-        return True
+        if not record.name.startswith("kafka.net"):
+            return True
+        return record.levelno >= logging.WARNING and bool(self._KEEP.search(self._CHATTER.sub("", record.getMessage())))
 
 
 class TransientError(Exception):
@@ -112,8 +107,13 @@ def parse_event(value: bytes | None) -> tuple[dict | None, str]:
     return event, ""
 
 
-def handle_message(store: MailboxStore, pos: Position, value: bytes | None) -> str:
-    """Handle one record. Returns STORED, DUPLICATE or SKIPPED; raises TransientError when it must be retried."""
+def handle_message(
+    store: MailboxStore, pos: Position, value: bytes | None, send_to: Callable[[str], bool] | None = None
+) -> str:
+    """Handle one record. Returns STORED, DUPLICATE or SKIPPED; raises TransientError when it must be retried.
+
+    `send_to` is given when real sending (SES) is on: it says whether this recipient may be sent to. Sending itself is
+    the sender thread's job (ses_sender.py): the offset never waits for SES."""
     event, reason = parse_event(value)
     if event is None:
         logger.warning(f"skipping record {pos}: {reason}")
@@ -127,15 +127,23 @@ def handle_message(store: MailboxStore, pos: Position, value: bytes | None) -> s
         # deterministic: the same record would fail the same way, so retrying only blocks the partition
         logger.error(f"skipping record {pos} order={order_id}: cannot render the confirmation ({type(err).__name__})")
         return SKIPPED
+    send = send_to is not None and send_to(event["email"])
     try:
-        mail_id = store.add(event["event_id"], order_id, event["email"], subject_for(order_id), html, text)
-    except sqlite3.Error as err:
-        raise TransientError(f"mailbox: {type(err).__name__}: {err}") from err
+        mail_id = store.add(event["event_id"], order_id, event["email"], subject_for(order_id), html, text, send=send)
+    except InvalidMail as err:
+        # deterministic as well: the database refuses this mail every time
+        logger.error(f"skipping record {pos} order={order_id}: the mailbox cannot hold this mail ({err})")
+        return SKIPPED
+    except MailboxError as err:
+        raise TransientError(f"mailbox: {err}") from err
     if mail_id is None:
         logger.info(f"duplicate event for order={order_id} at {pos}, mail already stored")
         return DUPLICATE
     # The recipient is deliberately not logged (contract: never log the payload); the order id identifies the mail.
     logger.info(f"A request to send order confirmation email for order={order_id} has been received ({pos}).")
+    if send_to is not None:
+        note = "queued for sending" if send else "stored only: the recipient is not on SES_ALLOWED_RECIPIENTS"
+        logger.info(f"confirmation for order={order_id} {note}")
     return STORED
 
 
@@ -166,6 +174,8 @@ class OrdersPlacedConsumer:
         backoff_initial: float = 1.0,
         backoff_max: float = 30.0,
         poll_timeout_ms: int = 500,
+        security: dict | None = None,
+        send_to: Callable[[str], bool] | None = None,
     ):
         self.brokers, self.group_id, self.store, self.stop_event, self.topic = (
             brokers,
@@ -175,6 +185,8 @@ class OrdersPlacedConsumer:
             topic,
         )
         self._factory = consumer_factory or self._kafka_consumer
+        self._security = dict(security or {})  # TLS and SASL options (kafka_settings.client_options)
+        self._send_to = send_to  # None while SES sending is off
         self._backoff_initial, self._backoff_max = backoff_initial, backoff_max
         self._poll_timeout_ms = poll_timeout_ms
         self._thread: threading.Thread | None = None
@@ -246,18 +258,26 @@ class OrdersPlacedConsumer:
             client_id="email-service",
             enable_auto_commit=False,
             auto_offset_reset="earliest",  # a new group starts at the beginning of the topic
-            allow_auto_create_topics=True,
+            allow_auto_create_topics=False,  # topics are declared by the platform; no create right is needed
             max_poll_records=1,  # one message at a time: handle, store, commit
             session_timeout_ms=10000,
             heartbeat_interval_ms=3000,
             metadata_max_age_ms=30000,  # notice a topic that appears later within 30 s
             request_timeout_ms=15000,
             bootstrap_timeout_ms=2000,  # the constructor blocks this long when no broker answers; then _connect retries
+            **self._security,
         )
 
     def _wait(self, seconds: float) -> bool:
         """Sleep that wakes up on shutdown. True when we should stop."""
         return self.stop_event.wait(seconds)
+
+    def _login_hint(self) -> str:
+        """The client often gets no reason from the broker (a refused password is a lost connection to it)."""
+        names = ["KAFKA_BROKERS", "KAFKA_SSL_CA_FILE"]
+        if self._security.get("security_protocol", "").startswith("SASL_"):
+            names += ["KAFKA_SASL_MECHANISM", "KAFKA_SASL_USERNAME", "KAFKA_SASL_PASSWORD"]
+        return f"a refused login can look like this, check {', '.join(names)} and the broker log"
 
     def _connect(self):
         backoff = Backoff(self._backoff_initial, self._backoff_max)
@@ -270,8 +290,11 @@ class OrdersPlacedConsumer:
                 logger.info(f"kafka consumer started group={self.group_id} topic={self.topic}")
                 return consumer
             except Exception as err:  # broker not there (yet): keep trying, never crash-loop
-                if attempt == 1 or attempt % 10 == 0:
-                    logger.info(f"kafka not reachable yet ({type(err).__name__}), retrying (attempt {attempt})")
+                message = f"kafka not reachable yet ({type(err).__name__}), retrying (attempt {attempt})"
+                if self._security and (attempt == SECURED_HINT_ATTEMPT or attempt % 10 == 0):
+                    logger.warning(f"{message}; {self._login_hint()}")
+                elif attempt == 1 or attempt % 10 == 0:
+                    logger.info(message)
                 if self._wait(backoff.next()):
                     break
         return None
@@ -285,7 +308,7 @@ class OrdersPlacedConsumer:
         meta = OffsetAndMetadata(pos.offset + 1, "", getattr(record, "leader_epoch", None) or -1)
         while True:
             try:
-                consumer.commit({TopicPartition(pos.topic, pos.partition): meta})
+                consumer.commit({TopicPartition(pos.topic, pos.partition): meta}, timeout_ms=COMMIT_TIMEOUT_MS)
                 return True
             except CommitFailedError:
                 # The group was rebalanced under us: the partition is re-read from the last commit (idempotent).
@@ -306,7 +329,7 @@ class OrdersPlacedConsumer:
             backoff = Backoff(self._backoff_initial, self._backoff_max)
             while True:
                 try:
-                    outcome = handle_message(self.store, pos, record.value)
+                    outcome = handle_message(self.store, pos, record.value, self._send_to)
                     break
                 except TransientError as err:
                     self.failed_attempts += 1
@@ -354,7 +377,7 @@ class OrdersPlacedConsumer:
         finally:
             self._lag = {}  # the partitions are given up: no stale series
             try:
-                consumer.close(autocommit=False)
+                consumer.close(autocommit=False, timeout_ms=CLOSE_TIMEOUT_MS)
             except Exception as err:
                 logger.warning(f"closing the kafka consumer failed ({type(err).__name__})")
             logger.info("kafka consumer stopped")

@@ -3,7 +3,18 @@
 import grpc
 import pytest
 
+from mailbox_store import MailboxError, NoMailbox
 from tests.conftest import make_event
+
+
+@pytest.fixture(params=["fake", "postgres"])
+def store(request):
+    """The whole API runs against the stand-in and, when a Postgres is there, against the real store."""
+    if request.param == "postgres":
+        return request.getfixturevalue("pg_store")
+    from tests.fakes import FakeMailbox
+
+    return FakeMailbox()
 
 
 @pytest.fixture()
@@ -88,14 +99,6 @@ def test_health_is_serving(api):
     assert resp.status == health_pb2.HealthCheckResponse.SERVING
 
 
-def test_a_broken_database_is_unavailable_not_a_crash(api, store):
-    stubs, mailbox, _ = api
-    store.close()
-    with pytest.raises(grpc.RpcError) as err:
-        mailbox.ListOrderEmails(stubs.mailbox_pb2.ListOrderEmailsRequest(order_ids=["ORD-1"]))
-    assert err.value.code() == grpc.StatusCode.UNAVAILABLE
-
-
 def test_mail_from_an_event_is_listed_with_its_subject(api, store):
     from consumer import STORED, Position, handle_message
 
@@ -124,3 +127,47 @@ def test_reflection_lists_every_service_and_serves_descriptors(api):
     for symbol in ("hipstershop.EmailService", "hipstershop.mailbox.MailboxService"):
         answer = ask(reflection_pb2.ServerReflectionRequest(file_containing_symbol=symbol))
         assert len(answer.file_descriptor_response.file_descriptor_proto) > 0, symbol
+
+
+def test_a_failing_database_answers_unavailable(api, store, monkeypatch):
+    stubs, mailbox, _ = api
+
+    def down(*args, **kwargs):
+        raise MailboxError("OperationalError: connection refused")
+
+    monkeypatch.setattr(store, "list_for_orders", down)
+    monkeypatch.setattr(store, "get", down)
+    for call in (
+        lambda: mailbox.ListOrderEmails(stubs.mailbox_pb2.ListOrderEmailsRequest(order_ids=["ORD-1"])),
+        lambda: mailbox.GetOrderEmail(stubs.mailbox_pb2.GetOrderEmailRequest(email_id="x", order_id="ORD-1")),
+    ):
+        with pytest.raises(grpc.RpcError) as err:
+            call()
+        assert err.value.code() == grpc.StatusCode.UNAVAILABLE
+        assert err.value.details() == "mailbox unavailable: MailboxError"  # no database internals to the caller
+
+
+def test_the_read_gets_the_time_the_caller_still_waits(api, store, monkeypatch):
+    stubs, mailbox, _ = api
+    seen = []
+    monkeypatch.setattr(store, "list_for_orders", lambda ids, timeout=None: seen.append(timeout) or [])
+    mailbox.ListOrderEmails(stubs.mailbox_pb2.ListOrderEmailsRequest(order_ids=["ORD-1"]), timeout=30)
+    assert len(seen) == 1 and 0 < seen[0] < 60  # (grpc computes it from the wall clock)
+
+
+def test_without_a_database_the_mailbox_is_empty(stubs):
+    import server
+
+    srv = server.create_server(NoMailbox())
+    port = srv.add_insecure_port("127.0.0.1:0")
+    srv.start()
+    try:
+        with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
+            mailbox = stubs.mailbox_pb2_grpc.MailboxServiceStub(channel)
+            listed = mailbox.ListOrderEmails(stubs.mailbox_pb2.ListOrderEmailsRequest(order_ids=["o"]), timeout=30)
+            assert list(listed.emails) == []
+            with pytest.raises(grpc.RpcError) as err:
+                mailbox.GetOrderEmail(stubs.mailbox_pb2.GetOrderEmailRequest(email_id="x", order_id="o"), timeout=30)
+            assert err.value.code() == grpc.StatusCode.NOT_FOUND
+    finally:
+        srv.stop(0).wait()

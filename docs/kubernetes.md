@@ -1,6 +1,6 @@
 # Kubernetes
 
-**Workload:** with Kafka off, stateless (scale freely). **With Kafka on it holds state:** every replica has its own SQLite mailbox and the consumer group splits the 3 partitions between them, so with more than one replica a mail lives only in the pod that consumed its order, and `ListOrderEmails` / `GetOrderEmail` (balanced across pods) would answer inconsistently. Run **one replica** with a persistent or emptyDir `/data` until the mailbox moves to shared storage. The Helm chart (2 replicas, HPA, read-only root filesystem, no volume) is **not updated**; that is Deferred work.
+**Workload:** stateless; the mailbox is in Postgres, so any number of replicas can run (they share the consumer group, so the topic's partitions are split between them). Needs a database of its own (`DATABASE_URL`) when Kafka is on. The Helm chart does **not** set `DATABASE_URL` or mount a database CA yet.
 
 **Ports to declare**
 
@@ -23,7 +23,7 @@ livenessProbe:
   failureThreshold: 3
 ```
 
-**Graceful shutdown:** `SIGTERM` (and `SIGINT`) is handled even as PID 1: the Kafka consumer (if on) finishes its current message, commits and closes (bounded at 2 s, in parallel with the drain; a stuck consumer thread is abandoned and its message is redelivered), the server stops accepting new RPCs, gives in-flight ones up to 2 s (`server.stop(2)`), flushes telemetry when it is on (bounded at 2 s, also when the collector is unreachable) and exits `0`. The worst case (4 s) fits the chart's `terminationGracePeriodSeconds: 5`. Measured: `docker stop` on the idle container returned in 0.36 s with exit code 0; running from source against a stub OTLP receiver, the final traces, metrics and logs batches arrived after `SIGTERM` and the process exited 0; with nothing listening on the endpoint it exited 0 after the 2 s flush bound (a test covers this). With the consumer on (this branch): `docker stop` returned with exit code 0 in about 0.6 s with Kafka up, and the log shows the consumer stopped within 20 ms of `SIGTERM` with Kafka down; a test starts the real server with an unreachable broker and checks health `SERVING`, exit 0 and under 5 s.
+**Graceful shutdown:** `SIGTERM` (and `SIGINT`) is handled even as PID 1. All work in flight gets one window of 7.5 s, in parallel: running RPCs finish (`server.stop(7.5)`), the Kafka consumer finishes its current record, commits (5 s per attempt) and leaves the group (2 s), and a running SES call (2 s connect, 5 s read) finishes and records its result. What is still running afterwards is abandoned: an uncommitted record is redelivered, a send without a recorded result becomes `unknown`. Then telemetry is flushed (at most 2 s, also when the collector is unreachable), the database pool is closed (0.2 s) and the process exits `0`: within 10 s of `SIGTERM` in the worst case, at once when nothing is in flight. The pod needs `terminationGracePeriodSeconds` of the preStop sleep plus 10 s plus a margin: **20** with the chart's `preStopSleepSeconds: 5` (the chart still says 5).
 
 **Security context**
 
@@ -34,7 +34,7 @@ securityContext:
   runAsGroup: 10001
   allowPrivilegeEscalation: false
   capabilities: { drop: ["ALL"] }
-  readOnlyRootFilesystem: true   # verified in-cluster before the mailbox existed; with Kafka on, /data must be a writable volume (not yet in the chart)
+  readOnlyRootFilesystem: true   # nothing is written to disk
 ```
 
 **Resources** — requests sized from measured idle usage in the test stack (see the chart's `values.yaml` for limits):
@@ -45,7 +45,9 @@ resources:
   limits:   { cpu: "500m", memory: 192Mi }
 ```
 
-**Config / secrets:** `KAFKA_BROKERS`, `KAFKA_CONSUMER_GROUP`, `MAILBOX_DB` (no secrets; Kafka is plaintext without auth). If this ever becomes a real mailer, SMTP credentials belong in a `Secret`. The mailbox holds recipient addresses and order contents in clear text on the volume.
+Measured on 2026-12-04 (`docker stats`, three replicas after a few mails, SES sending on): about 64 MiB per replica with telemetry off, 73 MiB with telemetry and profiling on. Not measured under load.
+
+**Config / secrets:** `KAFKA_BROKERS`, `KAFKA_CONSUMER_GROUP`, `KAFKA_TOPIC_PREFIX`, `KAFKA_SECURITY_PROTOCOL` (`SASL_SSL`), `KAFKA_SASL_MECHANISM`, `KAFKA_SASL_USERNAME`, `KAFKA_SASL_PASSWORD` (secret), `KAFKA_SSL_CA_FILE` (the broker CA mounted), `DATABASE_URL` (secret; `sslmode=verify-full` with the database CA mounted). The mailbox holds recipient addresses and order contents in clear text in the database. For real sending (production only): `SES_SENDING_ENABLED`, `SES_ALLOWED_RECIPIENTS`, `SES_FROM_ADDRESS`, `AWS_REGION`, a service account with the IAM role (IRSA) and egress to the SES and STS endpoints.
 
 **Telemetry:** pushed, not scraped — OTLP/gRPC to Alloy (`global.monitoring.otlpEndpoint`), profiles to Alloy `:4040`. Metrics carry `job="email-service"` and `instance=<pod>`; no scrape annotations or `ServiceMonitor` are needed.
 

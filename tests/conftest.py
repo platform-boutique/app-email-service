@@ -225,8 +225,34 @@ def event_bytes(order_id="ORD-123", **overrides) -> bytes:
 
 @pytest.fixture()
 def store():
+    """The in-memory stand-in (tests/fakes.py). Tests of the database itself use `pg_store`."""
+    from tests.fakes import FakeMailbox
+
+    return FakeMailbox()
+
+
+@pytest.fixture(scope="session")
+def postgres_server():
+    from tests import postgres
+
+    with postgres.server() as url:
+        yield url
+
+
+@pytest.fixture()
+def pg_url(postgres_server):
+    """An empty database of its own on a real Postgres (skipped unless PG_INTEGRATION or TEST_DATABASE_URL is set)."""
+    from tests import postgres
+
+    with postgres.fresh_database(postgres_server) as url:
+        yield url
+
+
+@pytest.fixture()
+def pg_store(pg_url):
     from mailbox_store import MailboxStore
 
-    s = MailboxStore(":memory:")
+    s = MailboxStore(pg_url)
+    s.prepare()
     yield s
     s.close()

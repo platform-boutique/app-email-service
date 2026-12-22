@@ -87,7 +87,7 @@ def test_severity_is_lowercase_and_one_of_four(logs, level, severity):
     assert rec["severity"] == severity and RFC3339_MS.match(rec["timestamp"])
 
 
-def test_error_field_from_extra_and_from_exception(logs):
+def test_error_and_stack_fields_from_extra_and_from_exception(logs):
     logs.logger.error("failed", extra={"error": "boom"})
     try:
         raise ValueError("bad value")
@@ -96,7 +96,8 @@ def test_error_field_from_extra_and_from_exception(logs):
     first, second = logs.lines()
     assert first["error"] == "boom"
     assert second["error"] == "ValueError: bad value"
-    assert "Traceback" not in json.dumps(second)
+    assert second["stack"].startswith("Traceback (most recent call last):") and "\n" in second["stack"]
+    assert "stack" not in first
 
 
 def test_fields_extra_is_merged_and_quotes_stay_valid_json(logs):
