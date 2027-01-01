@@ -30,7 +30,7 @@ jobs:
       packages: write
       id-token: write # keyless cosign signing
       actions: read # the approval jobs read who approved the environments stage and prod of this run
-    uses: platform-boutique/platform-demo-workflows/.github/workflows/service-publish.yaml@4e25ad45aa4672355cde027a2a053c956f38576f # v3.8.0
+    uses: platform-boutique/platform-demo-workflows/.github/workflows/service-publish.yaml@7f5d1daee682f6c1f540b5d5a894de387d3345a8 # v3.8.1
     with:
       app: email-service
       trivyignores: .trivyignore

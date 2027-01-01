@@ -19,7 +19,7 @@ jobs:
     permissions:
       contents: read
       packages: write # the image job pushes ghcr.io/<repo>:tree-<hash> (same-repository runs; a fork's token stays read-only)
-    uses: platform-boutique/platform-demo-workflows/.github/workflows/service-ci-python.yaml@4e25ad45aa4672355cde027a2a053c956f38576f # v3.8.0
+    uses: platform-boutique/platform-demo-workflows/.github/workflows/service-ci-python.yaml@7f5d1daee682f6c1f540b5d5a894de387d3345a8 # v3.8.1
     with:
       integration-command: "PG_INTEGRATION=1 KAFKA_INTEGRATION=1 pytest"
       trivyignores: .trivyignore
@@ -33,4 +33,4 @@ jobs:
       contents: write
       pull-requests: write
       actions: write # starts Publish
-    uses: platform-boutique/platform-demo-workflows/.github/workflows/service-merge.yaml@4e25ad45aa4672355cde027a2a053c956f38576f # v3.8.0
+    uses: platform-boutique/platform-demo-workflows/.github/workflows/service-merge.yaml@7f5d1daee682f6c1f540b5d5a894de387d3345a8 # v3.8.1
